@@ -4409,8 +4409,8 @@ function updateCells(
 
             if (box) {
                 const label = box.querySelector('span');
-                label.style.color = data.max_v !== data.min_v && voltage === data.max_v ? '#ff6b6b' :
-                    data.max_v !== data.min_v && voltage === data.min_v ? '#65d48b' : '';
+                label.style.color = Number.isFinite(data.max_v) && Number.isFinite(data.min_v) && Math.round((data.max_v - data.min_v) * 1000) >= 6 && voltage === data.max_v ? '#ff6b6b' :
+                    Number.isFinite(data.max_v) && Number.isFinite(data.min_v) && Math.round((data.max_v - data.min_v) * 1000) >= 6 && voltage === data.min_v ? '#65d48b' : '';
 
 
                 box.classList.remove(
