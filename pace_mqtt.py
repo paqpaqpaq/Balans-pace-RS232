@@ -28,7 +28,7 @@ from flask import (
 # CONFIG
 # ============================================================
 
-# Configureer vaste USB-poorten via /etc/pace-bms.env.
+# Vaste hubpoorten: BMS1=.2, BMS2=.4, BMS3=.3.
 SERIAL_PORTS = {
     "BMS1": os.environ.get("PACE_SERIAL_BMS1", "/dev/serial/by-path/CHANGE-ME-BMS1"),
     "BMS2": os.environ.get("PACE_SERIAL_BMS2", "/dev/serial/by-path/CHANGE-ME-BMS2"),
@@ -3598,11 +3598,9 @@ body.parameter-busy main{pointer-events:none;user-select:none}
                 Volmelding
             </div>
 
-            <div
-                class="status-value"
-                id="{{ key }}_full"
-            >
-                –
+            <div class="status-value">
+                <span id="{{ key }}_full">–</span>
+                <small id="{{ key }}_full_change" style="display:block;color:#aab2bf;font-weight:400;margin-top:3px" title="Laatste geregistreerde omschakeling naar vol (Ja); gemeten waarden bij waarneming">–</small>
             </div>
 
         </div>
@@ -3612,8 +3610,16 @@ body.parameter-busy main{pointer-events:none;user-select:none}
 
 
     <div class="status-row">
-        <div class="status-name" title="Volle capaciteit volgens het BMS">FCC / cycli</div>
-        <div class="status-value" id="{{ key }}_info">–</div>
+        <div class="status-name" title="Volle capaciteit volgens het BMS">FCC</div>
+        <div class="status-value"><span id="{{ key }}_info">–</span>
+            <small id="{{ key }}_fcc_change" style="display:block;color:#aab2bf;font-weight:400;margin-top:3px" title="Laatste FCC-wijziging van minimaal 0,10 Ah in één stap; geen bewijs van een FCC-herberekening">–</small>
+        </div>
+    </div>
+    <div class="status-row">
+        <div class="status-name">Cycli</div>
+        <div class="status-value"><span id="{{ key }}_cycles">–</span>
+            <small id="{{ key }}_cycle_change" style="display:block;color:#aab2bf;font-weight:400;margin-top:3px" title="Datum, tijd en SOC bij het waarnemen van de laatste tellerwijziging">–</small>
+        </div>
     </div>
     <details class="diagnostics"><summary>Diagnostiek</summary>
 <p>FCC: volle capaciteit volgens het BMS. Een volmelding en een FCC-wijziging zijn afzonderlijke gebeurtenissen.</p>
@@ -4409,8 +4415,11 @@ function updateCells(
 
             if (box) {
                 const label = box.querySelector('span');
-                label.style.color = Number.isFinite(data.max_v) && Number.isFinite(data.min_v) && Math.round((data.max_v - data.min_v) * 1000) >= 6 && voltage === data.max_v ? '#ff6b6b' :
-                    Number.isFinite(data.max_v) && Number.isFinite(data.min_v) && Math.round((data.max_v - data.min_v) * 1000) >= 6 && voltage === data.min_v ? '#65d48b' : '';
+                // Celkleuren pas vanaf 6 mV verschil binnen dit pack.
+                const highlightExtremes = Number.isFinite(data.max_v) && Number.isFinite(data.min_v) &&
+                    Math.round((data.max_v - data.min_v) * 1000) >= 6;
+                label.style.color = highlightExtremes && voltage === data.max_v ? '#ff6b6b' :
+                    highlightExtremes && voltage === data.min_v ? '#65d48b' : '';
 
 
                 box.classList.remove(
@@ -4593,9 +4602,29 @@ function updateBms(
             data.full_capacity_ah,
             2
         )
-        + " Ah · cycli "
-        + data.cycle_count
+        + " Ah"
     );
+    setText(key + '_cycles', data.cycle_count);
+    const changeText = change => {
+        if (!change) return 'Nog geen wijziging geregistreerd';
+        const date = new Date(change.timestamp * 1000).toLocaleString('nl-NL', {
+            timeZone: 'Europe/Amsterdam', day: '2-digit', month: '2-digit', year: 'numeric',
+            hour: '2-digit', minute: '2-digit', second: '2-digit'
+        });
+        const soc = Number.isFinite(change.soc) ? change.soc.toFixed(2).replace('.', ',') + '%' : 'onbekend';
+        return 'Laatst gewijzigd: ' + date + ' · SOC ' + soc;
+    };
+    setText(key + '_fcc_change', data.capacity_changes?.full_capacity_ah
+        ? changeText(data.capacity_changes.full_capacity_ah).replace('Laatst gewijzigd:', 'Laatste wijziging ≥ 0,10 Ah:')
+        : 'Nog geen wijziging ≥ 0,10 Ah geregistreerd');
+    const fullChange = data.capacity_changes?.fully_charged;
+    const fullMeasurements = fullChange ? ' · ' +
+        (Number.isFinite(fullChange.current) ? fullChange.current.toFixed(2).replace('.', ',') + ' A' : 'A onbekend') + ' · ' +
+        (Number.isFinite(fullChange.voltage) ? fullChange.voltage.toFixed(3).replace('.', ',') + ' V' : 'V onbekend') : '';
+    setText(key + '_full_change', fullChange
+        ? changeText(fullChange).replace('Laatst gewijzigd:', data.fully_charged === 'Ja' ? 'Laatst gewijzigd:' : 'Laatst vol:') + fullMeasurements
+        : 'Nog geen volmelding geregistreerd');
+    setText(key + '_cycle_change', changeText(data.capacity_changes?.cycle_count));
 
 
     setText(
@@ -4836,6 +4865,19 @@ def api_live():
                     "BMS3"
                 ),
         }
+
+    # Copy snapshots before adding presentation metadata; never mutate the live cache.
+    with history_lock:
+        changes = {b: {} for b in BMS_ADDRESSES.values()}
+        if history_db is not None:
+            for bms, field, stamp, soc, current, voltage in history_db.execute(
+                    "SELECT bms,field,ts,soc,current,voltage FROM display_last_changes_v3"):
+                if bms in changes:
+                    changes[bms][field] = {"timestamp": stamp, "soc": soc,
+                                           "current": current, "voltage": voltage}
+    for bms in BMS_ADDRESSES.values():
+        if data[bms] is not None:
+            data[bms] = dict(data[bms], capacity_changes=changes[bms])
 
     data["_health"] = {"mqtt_connected": bool(mqtt_client and mqtt_client.is_connected()), "history_error": history_error, "connections": {b: dict(h) for b, h in connection_health.items()}}
     response = jsonify(
@@ -5742,6 +5784,28 @@ def init_history():
         history_db.execute('CREATE TABLE IF NOT EXISTS parameter_baselines (bms TEXT PRIMARY KEY,value TEXT)')
         history_db.execute("INSERT OR IGNORE INTO parameter_baselines SELECT 'BMS1',value FROM parameter_baseline WHERE id=1")
         history_db.execute('CREATE TABLE IF NOT EXISTS capacity_baselines (bms TEXT PRIMARY KEY,value TEXT)')
+        history_db.execute('CREATE TABLE IF NOT EXISTS display_last_changes_v3 '
+                           '(bms TEXT,field TEXT,ts REAL NOT NULL,soc REAL,PRIMARY KEY(bms,field))')
+        columns = {row[1] for row in history_db.execute('PRAGMA table_info(display_last_changes_v3)')}
+        for column in ('current', 'voltage'):
+            if column not in columns:
+                history_db.execute(f'ALTER TABLE display_last_changes_v3 ADD COLUMN {column} REAL')
+        # Preserve filtered FCC/cycle records; reconstruct only rising Fully edges.
+        if history_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='display_last_changes_v2'").fetchone():
+            history_db.execute("INSERT OR IGNORE INTO display_last_changes_v3(bms,field,ts,soc) SELECT bms,field,ts,soc FROM display_last_changes_v2 WHERE field IN ('full_capacity_ah','cycle_count')")
+        # Preserve cycle timestamps from the previous version even if its events expired.
+        if history_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='capacity_last_changes'").fetchone():
+            history_db.execute("INSERT OR IGNORE INTO display_last_changes_v3(bms,field,ts,soc) SELECT bms,field,ts,soc FROM capacity_last_changes WHERE field='cycle_count'")
+        for bms, stamp, detail in history_db.execute(
+                "SELECT bms,ts,detail FROM status_events WHERE kind='status' ORDER BY ts").fetchall():
+            detail = json.loads(detail)
+            remember_full_change(bms, stamp, detail.get('before'), detail.get('after'))
+        # Recover actual changes from retained events, never use a first baseline as a change.
+        for bms, stamp, detail in history_db.execute(
+                "SELECT bms,ts,detail FROM status_events WHERE kind='capacity' ORDER BY ts").fetchall():
+            detail = json.loads(detail)
+            remember_capacity_changes(bms, stamp, detail.get('context', {}).get('soc'),
+                                      detail.get('changes', []))
         history_db.execute('CREATE TABLE IF NOT EXISTS observed_bits (bms TEXT,offset INTEGER,bit INTEGER,value INTEGER,PRIMARY KEY(bms,offset,bit,value))')
         history_db.execute('CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts)')
         history_db.execute('CREATE INDEX IF NOT EXISTS events_ts ON status_events(ts)')
@@ -5875,6 +5939,7 @@ def record_status_event(bms, status, snapshot):
                         event_insert(bms,'status' if before else 'baseline',{
                             'changes':changes,'raw_before':old_raw,'raw_after':raw,
                             'before':before['context'] if before else None,'after':context})
+                    remember_full_change(bms, snapshot['timestamp'], before['context'] if before else None, context)
                     history_db.execute('INSERT OR REPLACE INTO status_baselines VALUES (?,?,?)',(bms,json.dumps(raw),json.dumps(context)))
             # Compare measurements with the immediately preceding successful poll.
             previous_observations[bms]={'raw':raw,'context':context}
@@ -5883,6 +5948,45 @@ def record_status_event(bms, status, snapshot):
         if event_error!=str(exc):
             print(f'Statuslog fout: {exc}',flush=True)
         event_error=str(exc)
+
+def remember_full_change(bms, stamp, before, after):
+    def state(value):
+        if value is True or value == 'Ja':
+            return True
+        if value is False or value == 'Nee':
+            return False
+        return None
+    if not before or not after:
+        return
+    old, new = state(before.get('fully_charged')), state(after.get('fully_charged'))
+    # Only a transition to Fully establishes the last full-charge observation.
+    if old is not False or new is not True:
+        return
+    history_db.execute(
+        'INSERT INTO display_last_changes_v3(bms,field,ts,soc,current,voltage) VALUES (?,?,?,?,?,?) '
+        'ON CONFLICT(bms,field) DO UPDATE SET ts=excluded.ts,soc=excluded.soc, '
+        'current=excluded.current,voltage=excluded.voltage '
+        'WHERE excluded.ts > display_last_changes_v3.ts OR '
+        '(excluded.ts = display_last_changes_v3.ts AND display_last_changes_v3.current IS NULL)',
+        (bms, 'fully_charged', stamp, after.get('soc'), after.get('current'), after.get('voltage')))
+
+
+def remember_capacity_changes(bms, stamp, soc, changes):
+    # Persist separately so the last observation survives event retention and restarts.
+    for change in changes:
+        field = change.get('parameter')
+        if field not in ('full_capacity_ah', 'cycle_count') or change.get('from') is None:
+            continue
+        if change.get('from') == change.get('to'):
+            continue
+        # FCC has 0.01 Ah resolution: integer units avoid float boundary errors at 0.10 Ah.
+        if field == 'full_capacity_ah' and abs(round(change['to'] * 100) - round(change['from'] * 100)) < 10:
+            continue
+        history_db.execute(
+            'INSERT INTO display_last_changes_v3(bms,field,ts,soc) VALUES (?,?,?,?) '
+            'ON CONFLICT(bms,field) DO UPDATE SET ts=excluded.ts,soc=excluded.soc '
+            'WHERE excluded.ts > display_last_changes_v3.ts', (bms, field, stamp, soc))
+
 
 def record_capacity_event(bms, status, snapshot):
     # Run on EVERY valid poll, independent of raw status-byte changes.
@@ -5901,6 +6005,7 @@ def record_capacity_event(bms, status, snapshot):
                         "context": observation_context(snapshot),
                         "raw_status": list(status["raw_payload"]),
                         "note": "FCC/cycli gewijzigd ten opzichte van vorige vastgelegde waarde. De oorzaak wordt niet door dit bericht uitgelezen."})
+                    remember_capacity_changes(bms, snapshot['timestamp'], snapshot['soc'], changes)
                     history_db.execute("INSERT OR REPLACE INTO capacity_baselines VALUES (?,?)", (bms,json.dumps(values)))
     except Exception as exc:
         print(f"{bms} FCC-log fout: {exc}", flush=True)
