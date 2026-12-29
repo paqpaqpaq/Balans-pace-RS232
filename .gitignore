@@ -6,3 +6,4 @@ pace_history.sqlite3*
 .env
 pace-bms.env
 pace-statuslog-*.json
+pace_soc_hours.json

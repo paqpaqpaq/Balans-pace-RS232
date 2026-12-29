@@ -25,6 +25,10 @@ Andere P16S200A-uitvoeringen gebruiken soms dezelfde protocolfamilie, maar kunne
 - JSON-export van alle aanwezige gebeurtenissen, de laatste 1, 6, 12 of 24 uur, vandaag, gisteren of een zelfgekozen periode.
 - Celspanningen, hoogste en laagste cel, celdelta, temperaturen, MOSFET-status, waarschuwingen en beveiligingen.
 - Werkelijke balanceerbits voor cellen C01 tot en met C16.
+- Eigen coulombtelling per pack met een vaste, instelbare capaciteit, onafhankelijk van de SOC en FCC van het BMS.
+- Maximale celdelta per dag, alleen voor dagen waarop de accu echt vol of echt leeg was, met het SOC-verloop op de achtergrond.
+- In alle grafieken een vakje met de bijbehorende gegevens bij aanwijzen of tikken.
+- SOC-grafiek van 24, 48 of 72 uur als PNG downloaden.
 - Parameterpanelen per BMS voor onder meer OV, UV, balanceren, slaapinstellingen, temperaturen, full-charge/SOC en de BMS-klok.
 - Instellingen worden na schrijven opnieuw gelezen en gecontroleerd.
 
@@ -52,6 +56,39 @@ De balanceerbits geven aan welke cellen de BMS als balancerend rapporteert. Ze b
 De portal toont geen berekende CAN Charge Current Limit. De eerder onderzochte instruction/control-bits volgden de numerieke CCL-stappen niet betrouwbaar. De lokale stroombegrenzer en de via CAN gerapporteerde CCL moeten daarom als afzonderlijke functies worden beschouwd.
 
 Een volmelding en een FCC-wijziging zijn afzonderlijke gebeurtenissen. Tijdens tests zijn zowel volmeldingen zonder FCC-wijziging als laadcycli met FCC-wijzigingen waargenomen. De precieze leervoorwaarden zijn onbekend. De portal toont FCC en cycli per BMS; FCC kan worden gelezen, maar niet geschreven.
+
+## Eigen coulombtelling
+
+Het programma telt per pack zelf de gemeten stroom op (Ah en kWh, laden en ontladen apart). De telling gebruikt een vaste capaciteit en niet de FCC van het BMS, omdat die kan verspringen.
+
+- **Capaciteit:** standaard 330 Ah. Dat is een waarde voor één bepaalde installatie. Vul de capaciteit van je eigen packs in met `PACE_COULOMB_CAPACITY_AH`, of per pack in de portal onder *Eigen coulombtelling* (20–1000 Ah). Een waarde uit de portal gaat voor. Er wordt hiervoor niets naar het BMS geschreven.
+- **IJken bij vol:** zodra het BMS de volmelding geeft, gaat de telling naar 100 %.
+- **IJken bij leeg:** de telling gaat naar 5 % als de laagste cel bij lichte ontlading (3 A tot 0,15 C) op of onder 2,95 V komt en de telling daar al dicht bij lag.
+- **Handmatig:** met de knop *Eigen telling gelijkzetten aan BMS-SOC*.
+- Bij een onderbreking van meer dan tien seconden wordt niets bijgeschat. Meetgaten staan bij *Details* in het vak van de telling.
+
+## Maximale celdelta
+
+Het paneel *Maximale celdelta* toont per dag en per BMS de grootste celdelta, over 14 dagen, 45 dagen of alles. Een dag telt alleen als **alle drie** de packs echt leeg of echt vol waren:
+
+| Gebied | Meting telt mee bij | Een dag loopt |
+|---|---|---|
+| Onderin | packspanning van 48,7 V of lager | van 12:00 tot 12:00, genoemd naar de begindag |
+| Bovenin | packspanning van 56,4 V of hoger, of BMS-SOC van minstens 99,5 % bij minstens 56,0 V | van 00:00 tot 24:00 |
+
+De grenzen gelden voor 16 LiFePO4-cellen in serie en staan in `DELTA_DAY_PACK` in `pace_mqtt.py`. Dagen worden ingedeeld in Nederlandse tijd. De delta hangt ook af van hoe diep de accu leeg of vol ging en van de stroom; daarom toont het vakje bij aanwijzen ook de celspanningen, packspanning, stroom en SOC.
+
+De grijze lijn op de achtergrond is de gemiddelde BMS-SOC van de drie packs, per uur, met het laagste en hoogste punt van dat uur. Met *SOC tonen* zet je hem uit. Onder *Details per meting* staan de losse metingen, een CSV-download en het importeren van oude JSON-logs.
+
+Na het bijwerken vult het programma de dagmaxima één keer op de achtergrond uit het bestaande celarchief. Het paneel toont dan een percentage; de metingen lopen door.
+
+Oudere uurwaarden van de SOC zijn optioneel aan te vullen, bijvoorbeeld uit Home Assistant. Zet dan `pace_soc_hours.json` naast de database en herstart de service:
+
+```json
+{"start": 498000, "values": [55, 58, 61]}
+```
+
+`start` is de Unix-tijd van het eerste uur gedeeld door 3600; daarna volgt één waarde per uur. Eigen metingen worden hiermee nooit overschreven.
 
 ## V2.1: compacte instellingen
 
@@ -160,7 +197,7 @@ De webportal is standaard bereikbaar op:
 http://IP-ADRES-VAN-DE-SERVER:8080/
 ```
 
-De portal heeft zelf geen gebruikerslogin. Stel hem niet rechtstreeks vanaf internet beschikbaar. Gebruik voor toegang buiten het lokale netwerk een VPN of een reverse proxy met authenticatie en HTTPS.
+De portal heeft zelf geen wachtwoord of gebruikerslogin, en kan wel instellingen naar de BMS'en schrijven. Iedereen die de pagina kan openen, kan dat dus ook. Gebruik hem alleen op je eigen, vertrouwde netwerk en stel hem niet rechtstreeks vanaf internet beschikbaar. Gebruik voor toegang buiten het lokale netwerk een VPN of een reverse proxy met authenticatie en HTTPS.
 
 ## MQTT instellen
 
@@ -185,6 +222,13 @@ Betekenis:
 | `PACE_MQTT_USER` | MQTT-gebruiker; leeg laten wanneer de broker geen login gebruikt |
 | `PACE_MQTT_PASSWORD` | Wachtwoord van die MQTT-gebruiker |
 | `PACE_MQTT_BASE_TOPIC` | Basis van alle state- en availabilitytopics |
+
+Overige instellingen in hetzelfde bestand:
+
+| Variabele | Doel |
+|---|---|
+| `PACE_COULOMB_CAPACITY_AH` | Vaste capaciteit per pack voor de eigen telling, standaard `330`; vul je eigen waarde in |
+| `PACE_CAN_BMS` | Pack dat via CAN met de omvormer is verbonden, standaard `BMS1` |
 
 Wanneer `PACE_MQTT_USER` leeg is, probeert het programma zonder gebruikersnaam en wachtwoord te verbinden.
 
@@ -224,7 +268,7 @@ Maak vóór wijzigingen een export of noteer alle bestaande waarden. Fabrieksins
 
 ## Historie en exports
 
-De grafieken tonen de laatste twee uur. SQLite bewaart compacte metingen elke vijf seconden gedurende 72 uur. Status- en parametergebeurtenissen blijven maximaal 30 dagen en 2.000 records bewaard; FCC- en cyclusgebeurtenissen maximaal één jaar en 3.000 records. De JSON-export gebruikt schema 2 en bevat de gegevens die nog bewaard zijn. Ruwe diagnostiek staat bij relevante gebeurtenissen; balansstatus blijft in de metingen beschikbaar.
+De SOC-, stroom- en spanningsgrafieken tonen de laatste twee uur. De portal haalt daarvoor steeds alleen de nieuwe metingen op, en het lezen van grafieken houdt het meten niet op. SQLite bewaart compacte metingen elke vijf seconden gedurende 72 uur. Status- en parametergebeurtenissen blijven maximaal 30 dagen en 2.000 records bewaard; FCC- en cyclusgebeurtenissen maximaal één jaar en 3.000 records. De JSON-export gebruikt schema 3 en bevat de gegevens die nog bewaard zijn. Ruwe diagnostiek staat bij relevante gebeurtenissen; balansstatus blijft in de metingen beschikbaar.
 
 De database staat standaard op:
 
@@ -233,6 +277,14 @@ De database staat standaard op:
 ```
 
 Wijzig dit desgewenst met `PACE_HISTORY_DB`. De servicegebruiker moet schrijfrechten hebben op de bovenliggende map.
+
+Daarnaast wordt bewaard:
+
+| Gegevens | Bewaartermijn |
+|---|---|
+| Celmetingen bij SOC ≤ 20 % of cel ≤ 3,100 V, en bij SOC ≥ 90 % of cel ≥ 3,450 V | 45 dagen |
+| Hoogste celdelta per dag | onbeperkt |
+| SOC per uur (gemiddelde, laagste en hoogste) | onbeperkt |
 
 JSON-exports kunnen ruwe BMS-status, celspanningen, tijden en parameterwijzigingen bevatten. Controleer deze bestanden voordat je ze openbaar deelt.
 

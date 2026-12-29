@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 
 import json
+import gzip
+import io
+import zlib
+import math
 import os
 import sqlite3
 import signal
@@ -15,10 +19,10 @@ import paho.mqtt.client as mqtt
 
 from flask import (
     Flask,
+    Response,
     abort,
     jsonify,
     redirect,
-    render_template_string,
     request,
     url_for,
 )
@@ -28,7 +32,7 @@ from flask import (
 # CONFIG
 # ============================================================
 
-# Vaste hubpoorten: BMS1=.2, BMS2=.4, BMS3=.3.
+# Pas de paden aan in /etc/pace-bms.env; zie de README.
 SERIAL_PORTS = {
     "BMS1": os.environ.get("PACE_SERIAL_BMS1", "/dev/serial/by-path/CHANGE-ME-BMS1"),
     "BMS2": os.environ.get("PACE_SERIAL_BMS2", "/dev/serial/by-path/CHANGE-ME-BMS2"),
@@ -1797,9 +1801,12 @@ def parse_limiter_start(payload):
     }
 
 
+# Fysiek met de omvormer verbonden BMS; niet automatisch afleidbaar uit RS232.
+CAN_CONNECTED_BMS = os.environ.get("PACE_CAN_BMS", "BMS1")
+
 CAN_PROTOCOL_NAMES = {
     0x00: "PACE",
-    0x01: "Pylon / Deye-familie",
+    0x01: "PYLON",
     0x02: "Growatt",
     0x03: "Victron",
     0x04: "Schneider / SE / SMA",
@@ -2391,6 +2398,188 @@ def write_pack_ov(
 # LIVE POLLING
 # ============================================================
 
+# Independent integration of measured DC current (+ charging), per pack.
+# The persisted full bit prevents a sticky full indication resetting every poll.
+COULOMB_MAX_GAP = 10.0
+# Leeg-ijkpunt: leeg is waar de omvormer stopt met ontladen (hier 5 %). De packs staan parallel, dus
+# leeg = laagste cel onder lichte ontlaadlast op of onder 2,95 V. Alleen ijken als de telling er redelijk bij ligt.
+LEEG_PCT = 5.0
+LEEG_CEL_V = 2.95
+LEEG_MIN_A = 3.0          # er moet ontladen worden (geen rustspanning)
+LEEG_MAX_C = 0.15         # lichte last: hooguit 0,15 C ontladen
+LEEG_MARGE = 5.0          # telling binnen +/- 5 procentpunt van 5 %, anders alleen melden
+LEEG_VRIJ_BOVEN = 20.0    # pas weer ijken nadat de pack boven 20 % is geweest
+# Vaste capaciteit per pack voor de eigen telling (Ah). De FCC van het BMS telt hierin niet mee.
+# Instelbaar in de portal, bewaard in coulomb_capacity; er wordt niets naar het BMS geschreven.
+COULOMB_CAPACITY_AH = float(os.environ.get("PACE_COULOMB_CAPACITY_AH", "330"))
+COULOMB_CAPACITY_MIN = 20.0
+COULOMB_CAPACITY_MAX = 1000.0
+coulomb_monotonic = {}
+
+
+def split_integral(a, b, hours):
+    """Positive and negative areas of a line, including a zero crossing."""
+    if a >= 0 and b >= 0:
+        return (a + b) * hours / 2, 0.0
+    if a <= 0 and b <= 0:
+        return 0.0, -(a + b) * hours / 2
+    fraction = abs(a) / (abs(a) + abs(b))
+    first, second = abs(a) * hours * fraction / 2, abs(b) * hours * (1 - fraction) / 2
+    return (first, second) if a > 0 else (second, first)
+
+
+def reference_fraction(state):
+    """Vulgraad (0-1) van het laatste ijkpunt; None als die niet uit de reden blijkt."""
+    reason = str(state.get('reference_reason', ''))
+    for prefix, fraction in (('Volmelding', 1.0), ('FCC bij volmelding', 1.0), ('Start', 1.0),
+                             ('Bovenijkpunt 95%', 0.95), ('Onderijkpunt 10%', 0.10),
+                             ('Onderijkpunt 5%', 0.05), ('Leeg-ijkpunt', LEEG_PCT / 100)):
+        if reason.startswith(prefix):
+            return fraction
+    return None
+
+
+def advance_coulomb(previous, sample, elapsed, capacity=COULOMB_CAPACITY_AH, fraction=None):
+    """Pure calculation; elapsed=None means restart, never extrapolate downtime.
+
+    capacity = vaste capaciteit; fraction = vulgraad van het laatste ijkpunt als de reden die niet noemt.
+    """
+    stamp, current, voltage, fcc, remaining = (
+        float(sample[k]) for k in ('timestamp', 'current', 'voltage',
+                                   'full_capacity_ah', 'remaining_capacity_ah'))
+    if not all(math.isfinite(x) for x in (stamp, current, voltage, fcc, remaining)) or fcc <= 0 or voltage <= 0:
+        raise ValueError('Ongeldige stroom/spanning/capaciteit voor eigen telling')
+    full = sample['fully_charged'] in (True, 'Ja')
+    state = dict(previous) if previous else dict(
+        remaining_ah=capacity * float(sample['soc']) / 100, capacity_ah=capacity, charge_ah=0.0, discharge_ah=0.0,
+        charge_kwh=0.0, discharge_kwh=0.0, gap_seconds=0.0, gap_count=0,
+        uncertain=True, reference_ts=stamp, reference_reason='Start uit BMS; wacht op volmelding',
+        last_full=False)
+    event = None
+    if previous:
+        if elapsed is not None and 0 < elapsed <= COULOMB_MAX_GAP:
+            incoming, outgoing = split_integral(previous['current'], current, elapsed / 3600)
+            energy_in, energy_out = split_integral(previous['current'] * previous['voltage'],
+                                                   current * voltage, elapsed / 3600000)
+            state['remaining_ah'] += incoming - outgoing
+            state['charge_ah'] += incoming
+            state['discharge_ah'] += outgoing
+            state['charge_kwh'] += energy_in
+            state['discharge_kwh'] += energy_out
+        else:
+            state['gap_seconds'] += max(0.0, stamp - previous['timestamp']) if elapsed is None else max(0.0, elapsed)
+            state['gap_count'] += 1
+            state['uncertain'] = True
+    # Andere vaste capaciteit (ook de eenmalige overgang van FCC): de Ah sinds het laatste ijkpunt blijven staan,
+    # alleen de stand op dat ijkpunt schuift mee. Daarna is capacity_ah gelijk aan de instelling: geen herhaling.
+    capacity_event = None
+    old_capacity = state['capacity_ah']
+    if abs(old_capacity - capacity) >= 0.005:
+        if fraction is None:
+            fraction = reference_fraction(state)
+        if fraction is None:
+            fraction = state['remaining_ah'] / old_capacity    # onbekend ijkpunt: eigen SOC gelijk houden
+        old_soc = 100 * state['remaining_ah'] / old_capacity
+        state['remaining_ah'] -= fraction * (old_capacity - capacity)
+        state['capacity_ah'] = capacity
+        capacity_event = (f"Vaste capaciteit {old_capacity:.2f} -> {capacity:.2f} Ah; eigen SOC "
+                          f"{old_soc:.2f} -> {100 * state['remaining_ah'] / capacity:.2f}%")
+    state['capacity_revision'] = 1
+    # Never continually clamp to 100%, even if the BMS full bit remains set.
+    if full and not state['last_full']:
+        state['remaining_ah'] = state['capacity_ah']
+        state['uncertain'] = False
+        state['reference_ts'] = stamp
+        state['reference_reason'] = 'Volmelding'
+        state['bottom_seen'] = False
+        state['low_seen'] = False
+        event = state['reference_reason']
+    # Leeg-ijkpunt: zie LEEG_*. Een keer per ontlaadbeurt; weer vrij boven LEEG_VRIJ_BOVEN of na een volmelding.
+    cellen = [float(v) for v in (sample.get('cells') or []) if v is not None and math.isfinite(float(v)) and float(v) > 0]
+    soc_nu = 100 * state['remaining_ah'] / state['capacity_ah']
+    if soc_nu > LEEG_VRIJ_BOVEN:
+        state['bottom_seen'] = False
+    licht = LEEG_MIN_A <= -current <= LEEG_MAX_C * state['capacity_ah']
+    if cellen and licht and not state.get('bottom_seen') and min(cellen) <= LEEG_CEL_V:
+        state['bottom_seen'] = True
+        if abs(soc_nu - LEEG_PCT) <= LEEG_MARGE:
+            state['remaining_ah'] = LEEG_PCT / 100 * state['capacity_ah']
+            state['uncertain'] = False
+            state['reference_ts'] = stamp
+            state['reference_reason'] = f'Leeg-ijkpunt (cel {min(cellen):.3f} V, was {soc_nu:.1f}%)'
+            event = state['reference_reason']
+        else:
+            event = f'Leeg gezien (cel {min(cellen):.3f} V), telling {soc_nu:.1f}% te ver van {LEEG_PCT:.0f}%: niet geijkt'
+    # Geen ijking op de BMS-SOC bij 10% en 95%: die wijkt onderweg meer af dan de eigen telling over een hele cyclus.
+    # IJken gebeurt op de volmelding (100%), op leeg (5%, zie LEEG_*) en handmatig via de portal.
+    bms_soc = float(sample['soc'])
+    if not math.isfinite(bms_soc) or not 0 <= bms_soc <= 100.5:
+        raise ValueError('Ongeldige BMS SOC voor ijking')
+    state.update(timestamp=stamp, current=current, voltage=voltage, last_full=full,
+                 last_bms_soc=bms_soc)
+    # Keep out-of-range SOC visible: clamping would conceal drift.
+    state['soc'] = 100 * state['remaining_ah'] / state['capacity_ah']
+    state['difference_pp'] = state['soc'] - sample['soc']
+    return state, '; '.join(e for e in (capacity_event, event) if e) or None
+
+
+def coulomb_capacity(bms):
+    """Ingestelde vaste capaciteit; aanroepen binnen history_lock."""
+    row = history_db.execute('SELECT capacity_ah FROM coulomb_capacity WHERE bms=?', (bms,)).fetchone()
+    return float(row[0]) if row else COULOMB_CAPACITY_AH
+
+
+def stored_reference_fraction(bms, state):
+    """Handmatig ijkpunt: het percentage staat in de vastgelegde ijkgebeurtenis."""
+    row = history_db.execute('SELECT after_state FROM coulomb_references WHERE bms=? AND ts=? ORDER BY id DESC LIMIT 1',
+                             (bms, state.get('reference_ts'))).fetchone()
+    after = json.loads(row[0]) if row else {}
+    return after['soc'] / 100 if after.get('reference_ts') == state.get('reference_ts') and 'soc' in after else None
+
+
+def update_coulomb(bms, sample):
+    now = time.monotonic()
+    with history_lock:
+        row = history_db.execute('SELECT value FROM coulomb_state WHERE bms=?', (bms,)).fetchone()
+        previous = json.loads(row[0]) if row else None
+        elapsed = now - coulomb_monotonic[bms] if bms in coulomb_monotonic else None
+        capacity = coulomb_capacity(bms)
+        fraction = None
+        if previous and abs(previous['capacity_ah'] - capacity) >= 0.005 and reference_fraction(previous) is None:
+            fraction = stored_reference_fraction(bms, previous)
+        state, event = advance_coulomb(previous, sample, elapsed, capacity, fraction)
+        # One-time user-requested starting point, including existing installations.
+        # Persist the revision so service restarts never repeat this adjustment.
+        if not previous or previous.get('baseline_revision', 0) < 1:
+            state.update(baseline_revision=1, capacity_ah=capacity,
+                         remaining_ah=capacity * 0.99,
+                         soc=99.0, difference_pp=99.0 - sample['soc'],
+                         reference_ts=sample['timestamp'],
+                         reference_reason='Start op 99% (aanname)', uncertain=False)
+            event = state['reference_reason']
+        pending = history_db.execute('SELECT requested_at FROM coulomb_pending WHERE bms=?', (bms,)).fetchone()
+        if pending and sample['timestamp'] >= pending[0]:
+            state.update(capacity_ah=capacity,
+                         remaining_ah=capacity * float(sample['soc']) / 100,
+                         soc=float(sample['soc']), difference_pp=0.0,
+                         reference_ts=sample['timestamp'],
+                         reference_reason='Handmatig geijkt op BMS-SOC', uncertain=False,
+                         baseline_revision=1)
+            event = state['reference_reason']
+        else:
+            pending = None
+        with history_db:
+            if pending:
+                history_db.execute('DELETE FROM coulomb_pending WHERE bms=?', (bms,))
+            history_db.execute('INSERT OR REPLACE INTO coulomb_state VALUES (?,?)',
+                               (bms, json.dumps(state, allow_nan=False)))
+            if event:
+                history_db.execute('INSERT INTO coulomb_references(bms,ts,reason,before_state,after_state) VALUES (?,?,?,?,?)',
+                                   (bms, sample['timestamp'], event, json.dumps(previous), json.dumps(state)))
+        coulomb_monotonic[bms] = now
+    return state
+
+
 def polling_loop(address, bms):
     io_context.bms = bms
     global live_cache
@@ -2433,6 +2622,11 @@ def polling_loop(address, bms):
                         status,
                     )
                 )
+
+                try:
+                    snapshot["coulomb"] = update_coulomb(bms, snapshot)
+                except Exception as exc:
+                    snapshot["coulomb"] = {"error": str(exc)}
 
                 with cache_lock:
 
@@ -3150,6 +3344,10 @@ button {
 .chart-reading {display:flex;flex-direction:column;gap:4px;min-width:0}
 .chart-label {font-size:12px;font-weight:600;opacity:.85}
 .chart-number {font-size:23px;line-height:1.2;white-space:nowrap}
+.chart-value-pair {display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 9px}
+.chart-own-soc {font-size:14px;font-weight:500;opacity:.58;white-space:nowrap}
+.chart-own-soc::before {content:'· ';}
+.chart-own-soc small {font-size:10px;font-weight:400;margin-left:3px}
 .chart-title strong {font-size:15px}
 .metric-value {font-size:clamp(13px,1.08vw,20px);white-space:nowrap}
 .metric-label {font-size:11px}
@@ -3257,6 +3455,16 @@ body.parameter-busy main{pointer-events:none;user-select:none}
 #settings-overig      { order: 5; }
 #settings-communicatie { order: 6; }
 
+
+/* De CAN-keuze gebruikt dezelfde waardekolom als de overige communicatiegegevens. */
+#settings-communicatie .protocol-readable dl{grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:12px;row-gap:5px;align-items:center;}
+#settings-communicatie .protocol-readable dt,#settings-communicatie .protocol-readable dd{min-height:29px;display:flex;align-items:center;min-width:0;}
+#settings-communicatie .can-protocol-form{margin:0;}
+#settings-communicatie .can-protocol-form label{display:block;margin:0;min-height:0;font:inherit;color:inherit;}
+#settings-communicatie .can-protocol-form select{height:29px;}
+#settings-communicatie .can-protocol-form .write{margin:0;white-space:normal;}
+#settings-communicatie .can-note{font-size:11px;margin:6px 0 0;}
+
 </style>
 
 </head>
@@ -3328,7 +3536,28 @@ body.parameter-busy main{pointer-events:none;user-select:none}
 
     <div class="chart-live" id="headline_soc">Wachten…</div>
 
+    <div id="headline_own_average" class="muted" style="margin-bottom:8px"></div>
     <canvas id="chart_soc"></canvas>
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px">
+        <label for="soc-download-hours">SOC-grafiek</label>
+        <select id="soc-download-hours" style="width:auto">
+            <option value="24">Laatste 24 uur</option>
+            <option value="48" selected>Laatste 48 uur</option>
+            <option value="72">Laatste 72 uur</option>
+        </select>
+        <button type="button" id="soc-download-button" class="read">Download PNG</button>
+    </div>
+    <div style="margin-top:10px">
+        <button type="button" id="coulomb-reanchor-button" class="read">Eigen telling gelijkzetten aan BMS-SOC</button>
+        <div class="muted" style="margin-top:5px">Alle drie BMS’en · historie en Ah/kWh blijven behouden</div>
+        <div id="coulomb-reanchor-status" class="muted" role="status"></div>
+    </div>
+    <div id="soc-download-status" class="muted" role="status" style="margin-top:5px"></div>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;cursor:pointer">
+        <input type="checkbox" id="show-own-soc" checked style="width:auto;margin:0">
+        Eigen SOC tonen · gemiddelde van drie · stippellijn
+    </label>
+    <div class="muted" style="font-size:12px;margin-top:4px">Doorgetrokken = BMS · lila stippellijn = gemiddelde eigen SOC</div>
 
 </div>
 
@@ -3378,6 +3607,42 @@ body.parameter-busy main{pointer-events:none;user-select:none}
 </div>
 
 
+<details id="delta-day-panel" style="margin:14px 0;padding:12px;background:#1b2028;border-radius:8px">
+<summary style="cursor:pointer;font-size:18px;font-weight:600">Maximale celdelta</summary>
+<div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:10px">
+<label>Gebied <select id="delta-day-mode"><option value="low">Onderin</option><option value="high">Bovenin</option></select></label>
+<label>Periode <select id="delta-day-period"><option value="14">14 dagen</option><option value="45" selected>45 dagen</option><option value="0">Alles</option></select></label>
+<label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer"><input type="checkbox" id="delta-day-soc" checked style="width:auto;margin:0">SOC tonen</label>
+<span id="delta-day-status" class="muted" role="status"></span>
+</div>
+<div class="chart-card" style="margin-top:10px"><strong id="delta-day-title">Hoogste celdelta per dag · mV</strong><canvas id="delta-day-chart" style="height:260px;width:100%"></canvas></div>
+<div style="overflow-x:auto;margin-top:6px"><table style="width:100%;text-align:left"><thead><tr><th>BMS</th><th>Laatste keer</th><th>Gemiddelde laatste 7 keer</th><th>7 keer daarvoor</th><th>Verschil</th><th>Hoogste in periode</th></tr></thead><tbody id="delta-day-summary"></tbody></table></div>
+<p class="muted" id="delta-day-note"></p>
+<details id="low-cell-panel" style="margin-top:12px">
+<summary style="cursor:pointer;font-size:14px;font-weight:600">Details per meting</summary>
+<p class="muted">Onderin: SOC ≤20% of cel ≤3,100 V · bovenin: SOC ≥90% of cel ≥3,450 V · vijfsecondenmetingen · 45 dagen bewaard</p>
+<div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center">
+<label>Gebied <select id="cell-edge-mode"><option value="low">Onderin</option><option value="high">Bovenin</option></select></label>
+<label>BMS <select id="low-cell-bms"><option>BMS1</option><option>BMS2</option><option>BMS3</option></select></label>
+<label>Periode <select id="low-cell-hours"><option value="24">24 uur</option><option value="48">48 uur</option><option value="72" selected>72 uur</option><option value="168">7 dagen</option><option value="336">14 dagen</option><option value="720">30 dagen</option><option value="1080">45 dagen</option></select></label>
+<button type="button" class="read" id="low-cell-refresh">Vernieuwen</button>
+<button type="button" class="read" id="low-cell-csv">Download celmetingen CSV</button>
+</div>
+<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+<label>Oude logs <input type="file" id="cell-edge-files" accept=".json,.gz" multiple></label>
+<button type="button" class="read" id="cell-edge-import">Importeer JSON / JSON.gz</button>
+</div><div id="cell-edge-import-status" class="muted" role="status"></div>
+<div id="low-cell-status" class="muted" role="status" style="margin:10px 0">Open dit paneel om de historie te laden.</div>
+<div style="overflow-x:auto"><table style="width:100%;text-align:left"><thead><tr><th>BMS</th><th>Meetpunten</th><th>Grootste delta</th><th>Laagste cel ooit in periode</th><th>Laatste SOC</th></tr></thead><tbody id="low-cell-summary"></tbody></table></div>
+<div class="chart-grid" style="margin-top:12px">
+<div class="chart-card"><strong>Celverschil · mV</strong><canvas id="low-chart-delta_mv" style="height:260px;width:100%"></canvas></div>
+<div class="chart-card"><strong>Laagste en hoogste cel · V</strong><canvas id="low-chart-min_mv" style="height:260px;width:100%"></canvas></div>
+<div class="chart-card"><strong>BMS-SOC en eigen SOC · %</strong><canvas id="low-chart-soc" style="height:260px;width:100%"></canvas></div>
+</div>
+<p class="muted">Onderin: laagste rood, hoogste groen; referenties 3,0/2,8 V en 6% SOC. Bovenin: hoogste rood, laagste groen; SOC-referentie 95%. Dit zijn weergavereferenties, geen bewijs van historische instellingen. Alleen opgeslagen metingen; geen invulling van gaten.</p>
+</details>
+</details>
+
 <!-- ======================================================
      BMS KOLOMMEN
      ====================================================== -->
@@ -3419,6 +3684,12 @@ body.parameter-busy main{pointer-events:none;user-select:none}
     </div>
 
 
+    <div class="metric" style="margin:12px 0">
+        <div class="metric-label">Eigen coulombtelling</div>
+        <div style="display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 9px"><div class="metric-value" id="{{ key }}_own_soc">–</div><span class="muted" id="{{ key }}_own_ah" style="font-size:12px"></span></div>
+        <div id="{{ key }}_own_problem" style="color:#ffb74d;font-size:12px" hidden></div>
+        <details class="own-details" style="margin-top:4px"><summary class="muted" style="cursor:pointer;font-size:12px">Details</summary><div id="{{ key }}_own_detail" style="font-size:12px;line-height:1.6;font-variant-numeric:tabular-nums"></div></details>
+    </div>
     <div class="metrics">
 
 
@@ -3662,7 +3933,18 @@ body.parameter-busy main{pointer-events:none;user-select:none}
 <div class="settings-pack {{ bms|lower }}"><strong>{{ bms }}{% if bms == 'BMS1' %} · master{% endif %}</strong>
 <p class="muted">{{ all_params[bms].read_at if all_params.get(bms) else 'Nog niet gelezen' }}</p>
 <form method="post" action="/parameters/read"><input type="hidden" name="bms" value="{{ bms }}"><button class="read" type="submit">Opnieuw lezen</button></form>
-{% if all_errors.get(bms) %}<p class="bad">{{ all_errors[bms] }}</p>{% endif %}</div>{% endfor %}</div><section class="settings-group" id="settings-stroom"><h3 class="group-title">Laadstroom</h3><div class="settings-comparison">{% for bms in ["BMS1","BMS2","BMS3"] %}{% set params = all_params.get(bms) %}
+{% if all_errors.get(bms) %}<p class="bad">{{ all_errors[bms] }}</p>{% endif %}</div>{% endfor %}</div><section class="settings-group" id="settings-telling"><h3 class="group-title">Eigen coulombtelling</h3><div class="settings-comparison">{% for bms in ["BMS1","BMS2","BMS3"] %}
+<div class="settings-pack {{ bms|lower }}"><h3 class="pack-heading">{{ bms }}{% if bms == 'BMS1' %} · master{% endif %}</h3><div class="param-card">
+<h3>Vaste capaciteit</h3>
+<p class="muted">Alleen voor de eigen telling. Wordt niet naar het BMS geschreven.</p>
+<form method="post" action="/parameters/coulomb-capacity">
+<input type="hidden" name="bms" value="{{ bms }}">
+<label>Capaciteit (Ah)
+<input name="capacity_ah" type="number" step="0.1" min="{{ own_capacity_min }}" max="{{ own_capacity_max }}"
+ value="{{ own_capacities[bms] }}" required></label>
+<button class="write" type="submit">Opslaan</button>
+</form>
+</div></div>{% endfor %}</div></section><section class="settings-group" id="settings-stroom"><h3 class="group-title">Laadstroom</h3><div class="settings-comparison">{% for bms in ["BMS1","BMS2","BMS3"] %}{% set params = all_params.get(bms) %}
 <div class="settings-pack {{ bms|lower }}"><h3 class="pack-heading">{{ bms }}{% if bms == 'BMS1' %} · master{% endif %}</h3>{% if params %}<div class="param-card">
 <h3>Laad-overstroom (CHG OC)</h3>
 <p class="muted">Waarschuwing en beveiliging bij te hoge laadstroom.</p>
@@ -3681,7 +3963,7 @@ body.parameter-busy main{pointer-events:none;user-select:none}
 </form>
 </div>{% else %}<p class="muted">Nog geen instellingen beschikbaar. Gebruik Opnieuw lezen.</p>{% endif %}{% if params %}<div class="param-card">
 <h3>Charge Current Limiter</h3>
-<p class="muted">Limiterinstellingen van het BMS. De CAN-laadstroomlimiet wordt niet uitgelezen.</p>
+<p class="muted">Noodrem op het laden in het BMS zelf. Komt de laadstroom van dit pack boven de inschakelstroom, dan knijpt het BMS terug naar een lage stroom (PACE noemt als voorbeeld 20 A). Gear kiest vermoedelijk de hoogte daarvan. Advies: Uit laten; nooit aanzetten met een inschakelstroom onder je normale laadstroom per pack.</p>
 <form method="post" action="/parameters/limiter-start">
 <input type="hidden" name="bms" value="{{ bms }}">
 <input type="hidden" name="payload_address" value="{{ params.limiter_start.payload_address }}">
@@ -4218,15 +4500,38 @@ Vertraging (min)
 </div>{% endfor %}</div></section><section class="settings-group" id="settings-communicatie"><h3 class="group-title">Communicatie</h3><div class="settings-comparison">{% for bms in ["BMS1","BMS2","BMS3"] %}{% set params = all_params.get(bms) %}
 <div class="settings-pack {{ bms|lower }}"><h3 class="pack-heading">{{ bms }}{% if bms == 'BMS1' %} · master{% endif %}</h3>{% if params %}<div class="param-card protocol-readable">
 <h3>Communicatie</h3>
-<dl><dt>Omvormer (CAN)</dt><dd>{{ params.protocols.can_name.split(' (')[0] }}</dd>
+{% if bms == can_bms %}<form class="can-protocol-form" method="post" action="/parameters/can-protocol">
+<input type="hidden" name="bms" value="{{ bms }}">
+<input type="hidden" name="expected_can" value="{{ params.protocols.can_raw }}">
+{% endif %}
+<dl>
+<dt>{% if bms == can_bms %}<label for="can-{{ bms }}">Omvormer (CAN)</label>{% else %}CAN-profiel{% endif %}</dt>
+<dd>{% if bms == can_bms %}
+<select id="can-{{ bms }}" name="can_protocol" required>
+{% if params.protocols.can_raw not in [1,41] %}<option value="" selected disabled>{{ params.protocols.can_name }}</option>{% endif %}
+<option value="41" {% if params.protocols.can_raw == 41 %}selected{% endif %}>DEYE</option>
+<option value="1" {% if params.protocols.can_raw == 1 %}selected{% endif %}>PYLON</option>
+</select>
+{% else %}{{ params.protocols.can_name.split(' (')[0] }}{% endif %}</dd>
 <dt>RS485</dt><dd>{{ params.protocols.rs485_name.split(' (')[0] }}</dd>
 <dt>Uitlezen</dt><dd>RS232 via USB</dd>
-<dt>Protocolkeuze</dt><dd>{{ 'Handmatig' if params.protocols.selection_raw == 1 else params.protocols.selection_name }}</dd></dl>
-<span class="muted">Alleen uitlezen</span></div>{% else %}<p class="muted">Nog geen instellingen beschikbaar. Gebruik Opnieuw lezen.</p>{% endif %}</div>{% endfor %}</div></section></section>
+<dt>Protocolkeuze</dt><dd>{{ 'Handmatig' if params.protocols.selection_raw == 1 else params.protocols.selection_name }}</dd>
+{% if bms == can_bms %}<dt></dt><dd><button class="write" type="submit" {% if params.protocols.selection_raw != 1 %}disabled{% endif %}>Opslaan en controleren</button></dd>{% endif %}
+</dl>
+{% if bms == can_bms %}</form>
+<p class="muted can-note">CAN-verbinding met de Deye via {{ bms }}.</p>
+{% if params.protocols.selection_raw != 1 %}<p class="muted">Stel protocolkeuze eerst op Handmatig in PBMS Tools.</p>{% endif %}
+{% endif %}
+</div>{% else %}<p class="muted">Nog geen instellingen beschikbaar. Gebruik Opnieuw lezen.</p>{% endif %}</div>{% endfor %}</div></section></section>
 
 <details id="event-log"><summary>Logboek en JSON-export</summary>
-<p>Volmeldingen, waarschuwingen, instellingen en FCC-wijzigingen. Balansstatus wordt bij de metingen bewaard.</p>
+<p>Volmeldingen, waarschuwingen, instellingen, FCC-wijzigingen en eigen coulomb-ijkmomenten. Alle meetwaarden blijven behouden; compacte JSON herhaalt minder veldnamen.</p>
 <form action="/api/events/export" method="get" style="display:flex;flex-wrap:wrap;align-items:end;gap:10px">
+<label>Formaat<br><select name="format" style="padding:8px;background:#12151b;color:#e5e7eb;border:1px solid #555;border-radius:5px">
+<option value="compact">Compacte JSON · alle meetwaarden</option>
+<option value="gzip">Compacte JSON.gz · kleinste bestand</option>
+<option value="classic">Klassieke JSON · compatibiliteit</option>
+</select></label>
 <label>Periode<br><select name="period" id="export-period" style="padding:8px;background:#12151b;color:#e5e7eb;border:1px solid #555;border-radius:5px">
 <option value="all">Alles wat bewaard is</option>
 <option value="1h" selected>Afgelopen 1 uur</option><option value="6h">Afgelopen 6 uur</option><option value="12h">Afgelopen 12 uur</option>
@@ -4418,8 +4723,9 @@ function updateCells(
                 // Celkleuren pas vanaf 6 mV verschil binnen dit pack.
                 const highlightExtremes = Number.isFinite(data.max_v) && Number.isFinite(data.min_v) &&
                     Math.round((data.max_v - data.min_v) * 1000) >= 6;
-                label.style.color = highlightExtremes && voltage === data.max_v ? '#ff6b6b' :
-                    highlightExtremes && voltage === data.min_v ? '#65d48b' : '';
+                const lowSoc = Number.isFinite(data.soc) && data.soc < 20;
+                label.style.color = highlightExtremes && voltage === data.max_v ? (lowSoc ? '#65d48b' : '#ff6b6b') :
+                    highlightExtremes && voltage === data.min_v ? (lowSoc ? '#ff6b6b' : '#65d48b') : '';
 
 
                 box.classList.remove(
@@ -4473,6 +4779,30 @@ function updateCells(
 }
 
 
+// Details van de eigen telling: open of dicht geldt voor alle drie de BMS'en en wordt per browser onthouden.
+const ownDetails=[...document.querySelectorAll('.own-details')];
+try{const open=localStorage.getItem('pace-own-details')==='true';for(const d of ownDetails)d.open=open;}catch(_){}
+for(const d of ownDetails)d.addEventListener('toggle',()=>{
+    for(const other of ownDetails)if(other.open!==d.open)other.open=d.open;
+    try{localStorage.setItem('pace-own-details',String(d.open));}catch(_){}
+});
+function updateOwnDetails(key,own,stamp){
+    const num=(v,n,unit)=>Number.isFinite(v)?v.toFixed(n).replace('.',',')+' '+unit:'–',ok=own&&!own.error,o=own||{};
+    setText(key+'_own_ah',ok?num(own.remaining_ah,1,'Ah'):'');
+    const problem=!own?'Wachten op eigen telling…':own.error?'Telling onderbroken: '+own.error:Date.now()/1000-stamp>15?'Geen recente meting':'';
+    const note=el(key+'_own_problem');note.hidden=!problem;setText(key+'_own_problem',problem);
+    const rows=[['Resterend',num(o.remaining_ah,2,'Ah')],['Capaciteit',num(o.capacity_ah,2,'Ah')],['Verschil met BMS',num(o.difference_pp,2,'procentpunt')],
+        ['Geladen',num(o.charge_ah,2,'Ah')+' · '+num(o.charge_kwh,3,'kWh')],['Ontladen',num(o.discharge_ah,2,'Ah')+' · '+num(o.discharge_kwh,3,'kWh')],
+        ['IJkpunt',o.reference_reason||'–'],['IJkpunt gezet',Number.isFinite(o.reference_ts)?new Date(o.reference_ts*1000).toLocaleString('nl-NL'):'–'],
+        ['Status',!ok?'–':own.uncertain?'Voorlopig: wacht op volgend ijkpunt':'Telling vanaf vermeld ijkpunt'],
+        ['Meetgaten totaal',(o.gap_count??'–')+' · '+num(o.gap_seconds,0,'s')]];
+    const box=el(key+'_own_detail');
+    if(!box.children.length)for(const [label] of rows){
+        const line=document.createElement('div'),name=document.createElement('span'),value=document.createElement('span');
+        line.style.cssText='display:flex;justify-content:space-between;gap:12px';name.className='muted';name.textContent=label;value.style.textAlign='right';line.append(name,value);box.append(line);
+    }
+    rows.forEach(([,text],i)=>{const value=box.children[i].lastChild;if(value.textContent!==text)value.textContent=text;});
+}
 function updateBms(
     name,
     data
@@ -4488,6 +4818,10 @@ function updateBms(
         name.toLowerCase()
     );
 
+
+    const own = data.coulomb;
+    setText(key + '_own_soc', own && !own.error ? fmt(own.soc, 2) + '%' : '–');
+    updateOwnDetails(key, own, data.timestamp);
 
     setText(
         key + "_time",
@@ -4675,7 +5009,73 @@ setInterval(refreshEvents,5000);
 
 const packColors = {BMS1:'#65d48b', BMS2:'#56a4ff', BMS3:'#ffab40'};
 let historyPacks = {BMS1:[], BMS2:[], BMS3:[]};
+let historyOwnAverage = [];
 let lastLive = {};
+let showOwnSoc = true;
+try { showOwnSoc = localStorage.getItem('pace-show-own-soc') !== 'false'; } catch (_) {}
+const ownSocToggle = document.getElementById('show-own-soc');
+ownSocToggle.checked = showOwnSoc;
+ownSocToggle.addEventListener('change', () => {
+    showOwnSoc = ownSocToggle.checked;
+    try { localStorage.setItem('pace-show-own-soc', String(showOwnSoc)); } catch (_) {}
+    drawCharts();
+    updateHeadlines(lastLive);
+});
+// Vakje bij aanwijzen, voor alle grafieken. Losse elementen boven het canvas: bewegen tekent de grafiek niet opnieuw.
+// Elke grafiek zet canvas.tipAt(px) → {x,top,bottom,dots,title,head,rows}; na verversen wordt het vakje op dezelfde plek bijgewerkt.
+const tipBox=document.createElement('div'),tipMarks=document.createElement('div');
+tipBox.id='chart-tip';
+tipBox.style.cssText='position:fixed;z-index:50;display:none;pointer-events:none;background:#16191f;border:1px solid #4a5364;border-radius:6px;padding:8px 10px;font-size:12px;line-height:1.5;font-variant-numeric:tabular-nums;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.45)';
+tipMarks.style.cssText='position:absolute;pointer-events:none;display:none';
+document.body.append(tipBox);
+let tipCanvas=null,tipX=0,tipY=0,tipTouch=null;
+const tipNum=(v,n,unit)=>Number.isFinite(v)?v.toFixed(n).replace('.',',')+(unit?' '+unit:''):'–';
+const tipTime=t=>new Date(t*1000).toLocaleString('nl-NL',{timeZone:'Europe/Amsterdam',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+function nearestPoint(points,key,t){
+    if(!points.length)return null;
+    let l=0,r=points.length-1;while(l<r){const mid=(l+r)>>1;if(points[mid][key]<t)l=mid+1;else r=mid;}
+    return l>0&&t-points[l-1][key]<=points[l][key]-t?points[l-1]:points[l];
+}
+function hideTip(){tipCanvas=null;tipBox.style.display=tipMarks.style.display='none';}
+function placeTip(){
+    if(!tipCanvas)return;
+    const c=tipCanvas.getBoundingClientRect(),vw=document.documentElement.clientWidth,vh=window.innerHeight,w=tipBox.offsetWidth,h=tipBox.offsetHeight;
+    if(!c.width||c.bottom<0||c.top>vh){hideTip();return;}
+    const px=c.left+tipMarks.tipLine,right=px+14,left=px-14-w;let x,y;
+    if(right+w<=vw-4||left>=4){x=right+w<=vw-4?right:left;y=Math.min(vh-h-4,Math.max(4,c.top+tipY-h/2));}
+    else{x=Math.min(vw-w-4,Math.max(4,px-w/2));y=c.top-h-6>=4?c.top-h-6:Math.max(4,Math.min(vh-h-4,c.bottom+6));}
+    tipBox.style.left=x+'px';tipBox.style.top=y+'px';
+}
+function showTip(){
+    if(!tipCanvas)return;
+    const c=tipCanvas,info=c.clientWidth&&c.tipAt?c.tipAt(tipX):null;
+    if(!info){hideTip();return;}
+    const host=c.parentNode;if(tipMarks.parentNode!==host){host.style.position='relative';host.append(tipMarks);}
+    tipMarks.style.left=c.offsetLeft+'px';tipMarks.style.top=c.offsetTop+'px';tipMarks.tipLine=info.x;
+    const mark=css=>{const e=document.createElement('div');e.style.cssText='position:absolute;'+css;return e;};
+    tipMarks.replaceChildren(mark('width:1px;background:#8a93a3;left:'+info.x+'px;top:'+info.top+'px;height:'+(info.bottom-info.top)+'px'),
+        ...info.dots.map(([x,y,color])=>mark('width:9px;height:9px;border-radius:50%;border:2px solid #16191f;box-sizing:border-box;background:'+color+';left:'+(x-4.5)+'px;top:'+(y-4.5)+'px')));
+    const title=document.createElement('div');title.textContent=info.title;title.style.cssText='font-weight:600;margin-bottom:3px';
+    const table=document.createElement('table');table.style.cssText='border-collapse:collapse;width:auto;font-size:12px';
+    for(const row of [...(info.head?[info.head]:[]),...info.rows]){
+        const tr=document.createElement('tr');
+        row.forEach((cell,i)=>{const td=document.createElement('td'),[text,color]=Array.isArray(cell)?cell:[cell,i?'':'#b7c0cf'];
+            td.textContent=text;td.style.cssText='border:0;padding:1px 0 1px '+(i?(window.innerWidth<520?8:14):0)+'px;text-align:'+(i?'right':'left')+(color?';color:'+color:'');tr.append(td);});
+        table.append(tr);
+    }
+    tipBox.replaceChildren(title,table);tipBox.style.display=tipMarks.style.display='block';placeTip();
+}
+function chartTip(canvas){
+    canvas.style.touchAction='pan-y'; // Verticaal vegen blijft scrollen; opzij vegen schuift het vakje mee.
+    const at=e=>{const b=canvas.getBoundingClientRect();tipCanvas=canvas;tipX=e.clientX-b.left;tipY=e.clientY-b.top;showTip();};
+    canvas.addEventListener('pointerdown',e=>{tipTouch=e.pointerType==='mouse'?null:e.clientX;});
+    canvas.addEventListener('pointermove',e=>{if(e.pointerType==='mouse'||(tipTouch!==null&&Math.abs(e.clientX-tipTouch)>8))at(e);});
+    canvas.addEventListener('pointerleave',e=>{if(e.pointerType==='mouse'&&tipCanvas===canvas)hideTip();});
+    canvas.addEventListener('click',at);
+}
+document.addEventListener('pointerdown',e=>{if(tipCanvas&&e.target!==tipCanvas)hideTip();});
+window.addEventListener('scroll',placeTip,{passive:true,capture:true});
+for(const field of ['soc','current','voltage'])chartTip(document.getElementById('chart_'+field));
 function drawCharts() {
     const spanSeconds=7200;
     const end = Date.now()/1000, start = end-spanSeconds;
@@ -4686,11 +5086,15 @@ function drawCharts() {
         const dpr = window.devicePixelRatio || 1;
         canvas.width = width*dpr; canvas.height = height*dpr;
         const ctx = canvas.getContext('2d'); ctx.scale(dpr,dpr);
-        const values = Object.values(historyPacks).flat().filter(p=>p.timestamp>=start && p.timestamp<=end && Number.isFinite(p[field])).map(p=>p[field]);
+        const lines = Object.entries(packColors).map(([bms,color])=>({
+            points:historyPacks[bms] || [], key:field, color, own:false}));
+        if(field === 'soc' && showOwnSoc) lines.push({
+            points:historyOwnAverage,key:'own_soc',color:'#d5c4ff',own:true});
+        const values = lines.flatMap(line=>line.points.filter(p=>p.timestamp>=start && p.timestamp<=end && Number.isFinite(p[line.key])).map(p=>p[line.key]));
         let lo = values.length ? Math.min(...values) : 0, hi = values.length ? Math.max(...values) : 1;
         const pad = Math.max((hi-lo)*0.12, field==='voltage'?0.03:field==='soc'?0.2:0.5);
         lo-=pad; hi+=pad;
-        if(field==='soc'){lo=Math.max(0,lo);hi=Math.min(100,hi);}
+        if(field==='soc' && !showOwnSoc){lo=Math.max(0,lo);hi=Math.min(100,hi);}
         const decimals = field==='voltage' || (hi-lo)/5<0.1 ? 2 : 1;
         const left=58, right=14, top=15, bottom=30;
         const x=t=>left+(t-start)/spanSeconds*(width-left-right);
@@ -4707,23 +5111,126 @@ function drawCharts() {
             ctx.fillText(new Date(t*1000).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'}),x(t),height-8);
         }
         ctx.save();ctx.beginPath();ctx.rect(left,top,width-left-right,height-top-bottom);ctx.clip();
-        for(const [bms,color] of Object.entries(packColors)) {
-            ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=1.4;
+        for(const line of lines) {
+            ctx.strokeStyle=line.color;ctx.lineWidth=line.own?2.2:1.4;
+            ctx.setLineDash(line.own?[6,4]:[]);
             ctx.beginPath();let previous=null;
-            for(const p of historyPacks[bms] || []) {
-                if(p.timestamp<start || p.timestamp>end || !Number.isFinite(p[field])) {previous=null;continue;}
-                if(!previous || p.timestamp-previous.timestamp>20) ctx.moveTo(x(p.timestamp),y(p[field]));
-                else ctx.lineTo(x(p.timestamp),y(p[field]));
+            for(const p of line.points) {
+                if(p.timestamp<start || p.timestamp>end || !Number.isFinite(p[line.key])) {previous=null;continue;}
+                const reset=line.own && previous && p.own_reference!==previous.own_reference;
+                if(!previous || p.timestamp-previous.timestamp>20 || reset) ctx.moveTo(x(p.timestamp),y(p[line.key]));
+                else ctx.lineTo(x(p.timestamp),y(p[line.key]));
                 previous=p;
             }
-            ctx.stroke();
+            ctx.stroke();ctx.setLineDash([]);
         }
         ctx.restore();
         if(!values.length) {ctx.fillStyle='#b7c0cf';ctx.textAlign='center';ctx.fillText('Wachten op metingen',width/2,height/2);}
+        canvas.tipAt=!values.length?null:px=>{
+            const t=start+Math.max(0,Math.min(1,(px-left)/(width-left-right)))*spanSeconds,names=Object.keys(packColors);
+            const near=points=>{const p=nearestPoint(points,'timestamp',t);return p&&p.timestamp>=start&&Math.abs(p.timestamp-t)<=20?p:null;};
+            const found=names.map(bms=>near(historyPacks[bms]||[])),average=near(historyOwnAverage);
+            const lead=found.filter(Boolean).reduce((a,p)=>!a||Math.abs(p.timestamp-t)<Math.abs(a.timestamp-t)?p:a,null);
+            const unit=field==='soc'?'%':field==='current'?'A':'V',digits=field==='current'?1:2,own=field==='soc'&&showOwnSoc;
+            const rows=names.map((bms,i)=>[bms,tipNum(found[i]?.[field],digits,unit),...(own?[tipNum(found[i]?.own_soc,2,unit)]:[])].map(v=>[v,packColors[bms]]));
+            if(field==='current')rows.push(['Totaal',tipNum(found.every(p=>p&&Number.isFinite(p.current))?found.reduce((sum,p)=>sum+p.current,0):NaN,1,unit)]);
+            if(own)rows.push(['Gemiddeld','',tipNum(average?.own_soc,2,unit)].map(v=>[v,'#d5c4ff']));
+            const dots=names.flatMap((bms,i)=>found[i]&&Number.isFinite(found[i][field])?[[x(found[i].timestamp),y(found[i][field]),packColors[bms]]]:[]);
+            if(own&&average&&Number.isFinite(average.own_soc))dots.push([x(average.timestamp),y(average.own_soc),'#d5c4ff']);
+            return {x:x(lead?lead.timestamp:t),top,bottom:height-bottom,dots,title:tipTime(lead?lead.timestamp:t),head:own?['','BMS','eigen']:null,rows};
+        };
     }
+    showTip();
 }
+
+document.getElementById('coulomb-reanchor-button').addEventListener('click',async()=>{
+    const button=document.getElementById('coulomb-reanchor-button');button.disabled=true;
+    setText('coulomb-reanchor-status','Herijking aanvragen…');
+    try{
+        const response=await fetch('/api/coulomb/reanchor',{method:'POST'});
+        const result=await response.json();
+        if(!response.ok)throw Error(result.error || 'Herijking aanvragen mislukt.');
+        setText('coulomb-reanchor-status',result.message);
+    }catch(error){setText('coulomb-reanchor-status',error.message || 'Herijking aanvragen mislukt.');}
+    finally{button.disabled=false;}
+});
+
+function renderSocDownload(data, hours, includeOwn) {
+    const canvas=document.createElement('canvas');canvas.width=2000;canvas.height=1050;
+    const ctx=canvas.getContext('2d');
+    const left=100,right=55,top=190,bottom=140,w=canvas.width,h=canvas.height;
+    const end=data.now,start=data.start;
+    const colors={BMS1:'#16824b',BMS2:'#2879d0',BMS3:'#c97900'};
+    const lines=Object.entries(colors).map(([name,color])=>({name,color,key:'soc',points:data.packs[name]||[],own:false}));
+    if(includeOwn)lines.push({name:'Eigen gemiddelde',color:'#7950b8',key:'own_soc',points:data.own_average||[],own:true});
+    let lo=Infinity,hi=-Infinity,first=Infinity,last=-Infinity;
+    for(const line of lines)for(const p of line.points){
+        if(p.timestamp<start || p.timestamp>end || !Number.isFinite(p[line.key]))continue;
+        lo=Math.min(lo,p[line.key]);hi=Math.max(hi,p[line.key]);first=Math.min(first,p.timestamp);last=Math.max(last,p.timestamp);
+    }
+    if(!Number.isFinite(lo))throw Error('Geen SOC-metingen beschikbaar voor deze periode.');
+    const pad=Math.max(2,(hi-lo)*.04);lo=Math.floor((lo-pad)/5)*5;hi=Math.ceil((hi+pad)/5)*5;
+    const x=t=>left+(t-start)/(end-start)*(w-left-right);
+    const y=v=>h-bottom-(v-lo)/(hi-lo)*(h-top-bottom);
+    const date=t=>new Date(t*1000).toLocaleString('nl-NL',{timeZone:'Europe/Amsterdam',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+    ctx.fillStyle='#ffffff';ctx.fillRect(0,0,w,h);
+    ctx.fillStyle='#17212e';ctx.font='bold 34px system-ui';ctx.fillText('SOC · laatste '+hours+' uur',left,55);
+    ctx.font='23px system-ui';ctx.fillText(date(start)+' – '+date(end)+' · Nederlandse tijd',left,95);
+    let legendX=left;
+    for(const line of lines){ctx.strokeStyle=line.color;ctx.lineWidth=3;ctx.setLineDash(line.own?[12,8]:[]);ctx.beginPath();ctx.moveTo(legendX,140);ctx.lineTo(legendX+50,140);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#17212e';ctx.fillText(line.name,legendX+62,148);legendX+=line.own?340:260;}
+    ctx.font='22px system-ui';
+    for(let i=0;i<=5;i++){
+        const value=lo+(hi-lo)*i/5,py=y(value);
+        ctx.strokeStyle='#dde2e8';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(left,py);ctx.lineTo(w-right,py);ctx.stroke();
+        ctx.fillStyle='#344054';ctx.textAlign='right';ctx.fillText(value.toFixed(1),left-15,py+7);
+    }
+    ctx.save();ctx.translate(30,(top+h-bottom)/2);ctx.rotate(-Math.PI/2);ctx.textAlign='center';ctx.fillText('SOC (%)',0,0);ctx.restore();
+    for(let i=0;i<=6;i++){
+        const t=start+(end-start)*i/6,px=x(t);
+        ctx.strokeStyle='#edf0f3';ctx.beginPath();ctx.moveTo(px,top);ctx.lineTo(px,h-bottom);ctx.stroke();
+        ctx.fillStyle='#344054';ctx.textAlign=i===0?'left':i===6?'right':'center';ctx.fillText(date(t),px,h-bottom+40);
+    }
+    ctx.save();ctx.beginPath();ctx.rect(left,top,w-left-right,h-top-bottom);ctx.clip();
+    for(const line of lines){
+        ctx.strokeStyle=line.color;ctx.lineWidth=line.own?3:2;ctx.setLineDash(line.own?[12,8]:[]);ctx.beginPath();let previous=null;
+        for(const p of line.points){
+            if(p.timestamp<start || p.timestamp>end || !Number.isFinite(p[line.key])){previous=null;continue;}
+            if(!previous || p.timestamp-previous.timestamp>20+(data.step||0) || (line.own && p.own_reference!==previous.own_reference))ctx.moveTo(x(p.timestamp),y(p[line.key]));
+            else ctx.lineTo(x(p.timestamp),y(p[line.key]));
+            previous=p;
+        }
+        ctx.stroke();
+    }
+    ctx.restore();ctx.setLineDash([]);ctx.textAlign='left';ctx.font='21px system-ui';ctx.fillStyle='#525f70';
+    ctx.fillText('Beschikbare metingen: '+date(first)+' – '+date(last)+' · meetgaten blijven leeg',left,h-55);
+    ctx.fillText(includeOwn?'Doorgetrokken: BMS · gestreept: gemiddelde van drie eigen tellers · herijkingen onderbroken':'Doorgetrokken: BMS · eigen telling uitgeschakeld',left,h-22);
+    return canvas;
+}
+document.getElementById('soc-download-button').addEventListener('click',async()=>{
+    const button=document.getElementById('soc-download-button');
+    const hours=Number(document.getElementById('soc-download-hours').value),includeOwn=showOwnSoc;
+    button.disabled=true;setText('soc-download-status','Historie ophalen en afbeelding maken…');
+    try{
+        const response=await fetch('/api/history/chart?hours='+hours,{cache:'no-store'});
+        if(!response.ok)throw Error('Ophalen mislukt (HTTP '+response.status+').');
+        const data=chartObjects(await response.json());
+        const canvas=renderSocDownload(data,hours,includeOwn);
+        const blob=await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(Error('PNG maken mislukt.')),'image/png'));
+        const url=URL.createObjectURL(blob),link=document.createElement('a');
+        link.href=url;link.download='pace-soc-'+hours+'uur-'+new Date(data.now*1000).toISOString().replace(/[:.]/g,'-')+'.png';
+        document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+        setText('soc-download-status','PNG gedownload · beschikbare metingen binnen de gekozen periode.');
+    }catch(error){setText('soc-download-status',error.message || 'Download mislukt.');}
+    finally{button.disabled=false;}
+});
+
 function updateHeadlines(data) {
     lastLive=data;
+    const averageLabel=document.getElementById('headline_own_average');
+    const ownPacks=Object.keys(packColors).map(bms=>data[bms]);
+    const allFresh=ownPacks.every(p=>p && Date.now()/1000-p.timestamp<=10 && p.coulomb && !p.coulomb.error && Number.isFinite(p.coulomb.soc));
+    averageLabel.hidden=!showOwnSoc;
+    averageLabel.textContent=allFresh?'Eigen gemiddelde: '+(ownPacks.reduce((sum,p)=>sum+p.coulomb.soc,0)/3).toFixed(2).replace('.',',')+'%':'Eigen gemiddelde: wachten op alle drie BMS’en';
     setText('connection-status', 'MQTT: '+(data._health?.mqtt_connected?'verbonden':'niet verbonden')+' · Historie: '+(data._health?.history_error || 'SQLite actief')+' · '+Object.entries(data._health?.connections || {}).map(([b,h])=>b+': '+(h.error || (h.verified?'eigen RS232 OK':'verbinden…'))).join(' · ')); 
     for(const field of ['soc','current','voltage']) {
         const container=document.getElementById('headline_'+field);container.replaceChildren();
@@ -4733,25 +5240,312 @@ function updateHeadlines(data) {
             span.className='chart-reading';
             const label=document.createElement('span');label.className='chart-label';label.textContent=bms;
             const value=document.createElement('span');value.className='chart-number';value.textContent=fresh?Number(p[field]).toFixed(field==='voltage'?2:1):'—';
-            span.append(label,value);
+            const pair=document.createElement('span');pair.className='chart-value-pair';
+            pair.appendChild(value);
+            if(field==='soc' && showOwnSoc) {
+                const own=document.createElement('span');own.className='chart-own-soc';
+                const valid=fresh && p.coulomb && !p.coulomb.error && Number.isFinite(p.coulomb.soc);
+                own.textContent=valid?p.coulomb.soc.toFixed(1):'—';
+                own.title='Eigen SOC (%) · onafhankelijke coulombtelling';
+                const hint=document.createElement('small');hint.textContent='eigen';
+                own.appendChild(hint);pair.appendChild(own);
+            }
+            span.append(label,pair);
             container.appendChild(span);
         }
     }
 }
+function chartObjects(data) {
+    const packs={};
+    for(const [bms,rows] of Object.entries(data.packs))packs[bms]=rows.map(r=>({timestamp:r[0],soc:r[1],current:r[2],voltage:r[3],own_soc:r[4]}));
+    return {...data,packs,own_average:data.own_average.map(r=>({timestamp:r[0],own_soc:r[1],own_reference:r[2]}))};
+}
+let historyTimer=null,historyBusy=false,historyLoaded=false;
 async function refreshHistory() {
-        try {
-        const r=await fetch('/api/history',{cache:'no-store'});
+    if(historyBusy)return;
+    clearTimeout(historyTimer);
+    if(document.hidden)return; // Bij terugkeer naar dit tabblad direct bijwerken.
+    historyBusy=true;
+    try {
+        const lastStamp=a=>a.length?a[a.length-1].timestamp:0;
+        const after=historyLoaded?'?after='+[...['BMS1','BMS2','BMS3'].map(b=>lastStamp(historyPacks[b])),lastStamp(historyOwnAverage)].join(','):'';
+        const r=await fetch('/api/history/chart'+after,{cache:'no-store'});
         if(!r.ok) throw Error(r.status);
-        const data=await r.json();historyPacks=data.packs;drawCharts();
+        const data=chartObjects(await r.json());
+        const merge=(old,add)=>(data.delta?old.concat(add):add).filter(p=>p.timestamp>=data.start);
+        for(const bms of Object.keys(data.packs))historyPacks[bms]=merge(historyPacks[bms],data.packs[bms]);
+        historyOwnAverage=merge(historyOwnAverage,data.own_average);historyLoaded=true;drawCharts();
         setText('history-status',data.error?'Historie opslaan mislukt: '+data.error:'SQLite · elke 5 s · laatste 2 uur · onderbrekingen blijven zichtbaar');
     } catch(e) {setText('history-status','Historie niet beschikbaar');}
-    setTimeout(refreshHistory,5000);
+    historyBusy=false;
+    historyTimer=setTimeout(refreshHistory,5000);
 }
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshHistory();});
 window.addEventListener('resize',drawCharts);
 refreshHistory();
 
+
+const deltaPanel=document.getElementById('delta-day-panel');
+const deltaMode=document.getElementById('delta-day-mode'),deltaPeriod=document.getElementById('delta-day-period');
+const deltaCanvas=document.getElementById('delta-day-chart');
+const deltaStore={};let deltaBusy=false;
+const deltaSoc=document.getElementById('delta-day-soc');
+try{deltaSoc.checked=localStorage.getItem('pace-delta-soc')!=='false';}catch(_){}
+const deltaCells=text=>text.split(',').map(c=>'C'+c).join('/');
+const deltaDate=day=>day.slice(8,10)+'-'+day.slice(5,7)+'-'+day.slice(0,4);
+const deltaNumber=day=>Date.UTC(+day.slice(0,4),day.slice(5,7)-1,+day.slice(8,10))/86400000;
+const deltaMv=(v,n=0)=>v.toFixed(n).replace('.',',')+' mV';
+const deltaVolt=mv=>(mv/1000).toFixed(3).replace('.',',')+' V';
+async function loadDeltaDays(){
+    if(deltaBusy||document.hidden||!deltaPanel.open)return;
+    deltaBusy=true;const mode=deltaMode.value,days=deltaPeriod.value;
+    try{
+        const r=await fetch('/api/delta-days?mode='+mode+'&days='+days,{cache:'no-store'});
+        if(!r.ok)throw Error('Ophalen mislukt (HTTP '+r.status+').');
+        const data=await r.json();
+        data.points=data.rows.map(row=>Object.fromEntries(data.fields.map((f,i)=>[f,row[i]])));
+        // SOC-verloop: per uur het gemiddelde plus het echte dal en de echte top met hun tijdstip.
+        data.curve=data.soc.flatMap(([hour,mean,low,lowTs,high,highTs])=>[
+            {ts:Math.min(hour*3600+1800,data.now),soc:mean},...(low===null?[]:[{ts:lowTs,soc:low}]),...(high===null?[]:[{ts:highTs,soc:high}])]).sort((a,b)=>a.ts-b.ts);
+        deltaStore[mode+days]=data;
+        setText('delta-day-status',data.filling===null?'':'Archief wordt verwerkt… '+Math.round(data.filling*100)+'%');
+        drawDeltaDays();
+        if(data.filling!==null)setTimeout(loadDeltaDays,3000);
+    }catch(e){setText('delta-day-status',e.message);}
+    finally{deltaBusy=false;if(mode!==deltaMode.value||days!==deltaPeriod.value)loadDeltaDays();}
+}
+function drawDeltaDays(){
+    const mode=deltaMode.value,low=mode==='low',data=deltaStore[mode+deltaPeriod.value],all=data?data.points:[];
+    const limit=Number(deltaPeriod.value),last=data?deltaNumber(data.today):0;
+    const shown=all.filter(p=>!limit||deltaNumber(p.day)>last-limit);
+    setText('delta-day-note','De delta hangt ook af van hoe '+(low?'diep de accu leeg':'ver de accu vol')+' ging; daarom staat de '+(low?'laagste':'hoogste')+' celspanning erbij. '+
+        (low?'Alleen dagen waarop de accu helemaal leeg was (ca. 5 %, packspanning tot 48,7 V).':'Alleen dagen waarop de accu helemaal vol was (100 %, packspanning rond 56,4 V of hoger).'));
+    const body=document.getElementById('delta-day-summary');body.replaceChildren();
+    const mean=a=>Math.round(a.reduce((s,p)=>s+p.delta_mv,0)/a.length*10)/10;
+    for(const bms of Object.keys(packColors)){
+        const own=all.filter(p=>p.bms===bms),now=own[own.length-1],recent=own.slice(-7),before=own.slice(-14,-7);
+        const a=recent.length===7?mean(recent):null,b=before.length===7?mean(before):null,diff=a!==null&&b!==null?Math.round((a-b)*10)/10:null;
+        const top=shown.filter(p=>p.bms===bms).reduce((best,p)=>!best||p.delta_mv>best.delta_mv?p:best,null);
+        const tr=document.createElement('tr');
+        const line=p=>deltaMv(p.delta_mv)+' · '+deltaDate(p.day)+(p.day===data.today?' (loopt nog)':'')+' · '+deltaCells(p.extreme_cells)+' '+deltaVolt(p.extreme_mv);
+        for(const [value,color] of [[bms,packColors[bms]],[now?line(now):'–'],[a!==null?deltaMv(a,1):'–'],[b!==null?deltaMv(b,1):'–'],
+            [diff!==null?(diff>0?'+':'')+deltaMv(diff,1):'–',diff<0?'#65d48b':diff>0?'#ffb74d':''],[top?line(top):'–']]){
+            const td=document.createElement('td');td.textContent=value;td.style.padding='8px 18px 8px 0';td.style.whiteSpace='nowrap';if(color)td.style.color=color;tr.append(td);
+        }
+        body.append(tr);
+    }
+    const w=deltaCanvas.clientWidth,h=260;deltaCanvas.tipAt=null;
+    if(!w)return;
+    const dpr=window.devicePixelRatio||1;deltaCanvas.width=w*dpr;deltaCanvas.height=h*dpr;
+    const ctx=deltaCanvas.getContext('2d');ctx.scale(dpr,dpr);ctx.font='12px system-ui';
+    if(!shown.length){ctx.fillStyle='#b7c0cf';ctx.fillText(!data?'Laden…':low?'In deze periode was de accu niet helemaal leeg':'In deze periode was de accu niet helemaal vol',16,60);showTip();return;}
+    const withSoc=deltaSoc.checked&&data.curve.length>1,wide=w>=520,scaleW=withSoc?32:0;
+    const L=42,R=(wide?96:54)+scaleW,T=18,B=28,end=data.now;
+    const first=Math.min(...shown.map(p=>p.ts),Math.max(limit?end-limit*86400:0,data.curve.length?data.curve[0].ts:end));
+    const top=Math.max(10,...shown.map(p=>p.delta_mv)),tick=[5,10,20,25,50,100,200,500].find(t=>top/t<=5)||1000,hi=Math.ceil(top/tick)*tick;
+    const x=t=>L+6+(t-first)/(end-first)*(w-L-R-12),y=v=>h-B-v/hi*(h-T-B),ySoc=v=>h-B-v/100*(h-T-B);
+    const curve=data.curve.filter(p=>p.ts>=first);
+    if(withSoc){
+        // Rustig op de achtergrond; een gat van meer dan twee uur blijft een gat.
+        let part=[];const parts=[part];
+        for(const p of curve){if(part.length&&p.ts-part[part.length-1].ts>7200)parts.push(part=[]);part.push(p);}
+        for(const line of parts){
+            if(line.length<2)continue;
+            ctx.beginPath();line.forEach((p,i)=>i?ctx.lineTo(x(p.ts),ySoc(p.soc)):ctx.moveTo(x(p.ts),ySoc(p.soc)));
+            ctx.strokeStyle='rgba(201,194,222,.38)';ctx.lineWidth=1;ctx.stroke();
+            ctx.lineTo(x(line[line.length-1].ts),h-B);ctx.lineTo(x(line[0].ts),h-B);ctx.closePath();ctx.fillStyle='rgba(201,194,222,.05)';ctx.fill();
+        }
+        ctx.fillStyle='rgba(201,194,222,.6)';ctx.textAlign='left';ctx.font='11px system-ui';
+        for(const v of [0,50,100])ctx.fillText(v+'%',w-R+2,ySoc(v)+4);
+        ctx.font='12px system-ui';
+    }
+    ctx.lineWidth=1;
+    for(let v=0;v<=hi;v+=tick){ctx.strokeStyle='#333b49';ctx.beginPath();ctx.moveTo(L,y(v));ctx.lineTo(w-R,y(v));ctx.stroke();ctx.fillStyle='#b7c0cf';ctx.textAlign='right';ctx.fillText(v,L-7,y(v)+4);}
+    const steps=wide?6:2;
+    for(let i=0;i<=steps;i++){
+        const t=first+(end-first)*i/steps;ctx.textAlign='center';
+        ctx.fillText(new Date(t*1000).toLocaleDateString('nl-NL',{timeZone:'Europe/Amsterdam',day:'2-digit',month:'2-digit'}),x(t),h-8);
+    }
+    const labels=[];
+    for(const [bms,color] of Object.entries(packColors)){
+        const line=shown.filter(p=>p.bms===bms);if(!line.length)continue;
+        ctx.strokeStyle=ctx.fillStyle=color;ctx.lineWidth=1;ctx.globalAlpha=.6;ctx.beginPath();
+        line.forEach((p,i)=>i?ctx.lineTo(x(p.ts),y(p.delta_mv)):ctx.moveTo(x(p.ts),y(p.delta_mv)));
+        ctx.stroke();ctx.globalAlpha=1;
+        for(const p of line){ctx.beginPath();ctx.arc(x(p.ts),y(p.delta_mv),wide?3.5:2.5,0,7);ctx.fill();}
+        const tail=line[line.length-1];labels.push({text:(wide?bms+' ':'')+deltaMv(tail.delta_mv),color,y:y(tail.delta_mv)+4});
+    }
+    // Eindwaarden onder elkaar houden als ze dicht bij elkaar liggen.
+    labels.sort((a,b)=>a.y-b.y);
+    for(let i=1;i<labels.length;i++)labels[i].y=Math.max(labels[i].y,labels[i-1].y+15);
+    const over=Math.max(0,labels[labels.length-1].y-(h-B));
+    ctx.textAlign='left';for(const label of labels){ctx.fillStyle=label.color;ctx.fillText(label.text,w-R+scaleW+6,label.y-over);}
+    const byTime=[...shown].sort((a,b)=>a.ts-b.ts),socColor='#c9c2de';
+    const socAt=t=>{
+        if(curve.length<2)return NaN;
+        let l=0,r=curve.length-1;while(l<r){const mid=(l+r)>>1;if(curve[mid].ts<t)l=mid+1;else r=mid;}
+        const b=curve[l],a=curve[l-1];
+        if(!a||t>b.ts)return Math.abs(b.ts-t)<=3600?b.soc:NaN;
+        return b.ts-a.ts>7200?NaN:b.ts===a.ts?b.soc:a.soc+(b.soc-a.soc)*(t-a.ts)/(b.ts-a.ts);
+    };
+    deltaCanvas.tipAt=px=>{
+        const t=first+Math.max(0,Math.min(1,(px-L-6)/(w-L-R-12)))*(end-first),near=nearestPoint(byTime,'ts',t);
+        const info={top:T,bottom:h-B,dots:[]};
+        if(Math.abs(x(near.ts)-x(t))>14){
+            const soc=socAt(t);if(withSoc&&Number.isFinite(soc))info.dots.push([x(t),ySoc(soc),socColor]);
+            return {...info,x:x(t),title:tipTime(t).slice(0,-3),rows:[['SOC gemiddeld',[tipNum(soc,0,'%'),socColor]]]};
+        }
+        const packs=Object.keys(packColors).map(bms=>shown.find(p=>p.day===near.day&&p.bms===bms));
+        const row=(label,value)=>[label,...packs.map(p=>p?value(p):'–')];
+        info.dots=packs.filter(Boolean).map(p=>[x(p.ts),y(p.delta_mv),packColors[p.bms]]);
+        const cell=(mv,ids)=>tipNum(mv/1000,3,'V')+' '+deltaCells(ids);
+        return {...info,x:x(near.ts),title:deltaDate(near.day)+(near.day===data.today?' (loopt nog)':'')+' · '+(low?'onderin':'bovenin'),
+            head:['',...Object.entries(packColors)],rows:[
+            ['Delta',...packs.map(p=>p?[deltaMv(p.delta_mv),packColors[p.bms]]:'–')],
+            row('Tijd',p=>{const [day,time]=tipTime(p.ts).split(/,? /);return (day===deltaDate(near.day)?'':day.slice(0,5)+' ')+time;}),
+            row('Laagste cel',p=>cell(p.min_mv,p.min_cells)),row('Hoogste cel',p=>cell(p.max_mv,p.max_cells)),
+            row((low?'Laagste':'Hoogste')+' die dag',p=>cell(p.extreme_mv,p.extreme_cells)),
+            row('Packspanning',p=>tipNum(p.voltage,2,'V')),row('Stroom',p=>tipNum(p.current,1,'A')),
+            row('BMS-SOC',p=>tipNum(p.soc,1,'%')),row('Eigen SOC',p=>tipNum(p.own_soc,1,'%'))]};
+    };
+    showTip();
+}
+chartTip(deltaCanvas);
+deltaPanel.addEventListener('toggle',()=>{if(deltaPanel.open){drawDeltaDays();loadDeltaDays();if(lowPanel.open)loadLowCells();}});
+for(const choice of [deltaMode,deltaPeriod])choice.addEventListener('change',()=>{drawDeltaDays();loadDeltaDays();});
+deltaSoc.addEventListener('change',()=>{try{localStorage.setItem('pace-delta-soc',String(deltaSoc.checked));}catch(_){}drawDeltaDays();});
+window.addEventListener('resize',()=>{if(deltaPanel.open)drawDeltaDays();});
+setInterval(loadDeltaDays,60000);
+let lowCellData=null,lowCellBusy=false;
+const lowGap=()=>10+2*(lowCellData?.step||0); // Punten binnen dezelfde pixel zijn samengevat.
+const lowPanel=document.getElementById('low-cell-panel');
+const lowBms=document.getElementById('low-cell-bms');
+const lowHours=document.getElementById('low-cell-hours');
+const edgeMode=document.getElementById('cell-edge-mode');
+function lowDate(t){return new Date(t*1000).toLocaleString('nl-NL',{timeZone:'Europe/Amsterdam'});}
+function lowNumber(v,n=2){return Number.isFinite(v)?v.toFixed(n).replace('.',','):'—';}
+function lowRows(bms){return lowCellData?lowCellData.points.filter(p=>p.bms===bms):[];}
+async function loadLowCells(){
+    if(lowCellBusy||document.hidden||!deltaPanel.open)return;
+    lowCellBusy=true;const wanted=lowHours.value,mode=edgeMode.value;
+    setText('low-cell-status','Celarchief laden…');
+    try{
+        const r=await fetch('/api/low-cells?chart=1&hours='+wanted+'&mode='+mode,{cache:'no-store'});
+        if(!r.ok)throw Error('Ophalen mislukt (HTTP '+r.status+').');
+        const data=await r.json();
+        data.points=data.rows.map(row=>Object.fromEntries(data.fields.map((f,i)=>[f,row[i]])));
+        lowCellData=data;drawLowCells();
+        setText('low-cell-status',Object.values(data.counts).reduce((a,b)=>a+b,0)+' '+(mode==='low'?'onderin':'bovenin')+' meetpunten in gekozen periode · '+(data.backfill?.rows||0)+' bij installatie overgenomen · archief '+(data.retained[0]?lowDate(data.retained[0])+' – '+lowDate(data.retained[1]):'nog leeg')+' · 45 dagen bewaartermijn');
+    }catch(e){lowCellData=null;drawLowCells();setText('low-cell-status',e.message);}
+    finally{lowCellBusy=false;if(wanted!==lowHours.value||mode!==edgeMode.value)loadLowCells();}
+}
+function drawLowCells(){
+    const summary=document.getElementById('low-cell-summary');summary.replaceChildren();
+    for(const name of ['BMS1','BMS2','BMS3']){
+        const a=lowRows(name),last=a[a.length-1];
+        const min=a.reduce((best,p)=>!best || p.min_mv<best.min_mv?p:best,null);
+        const peak=a.reduce((best,p)=>!best || p.delta_mv>best.delta_mv?p:best,null);
+        const tr=document.createElement('tr');
+        for(const value of [name,lowCellData?.counts[name]||0,peak?peak.delta_mv+' mV · '+lowDate(peak.ts):'—',min?lowNumber(min.min_mv/1000,3)+' V · C'+min.min_cells+' · '+lowDate(min.ts):'—',last?lowNumber(last.soc)+'%':'—']){
+            const td=document.createElement('td');td.textContent=value;td.style.padding='8px 10px 8px 0';tr.append(td);
+        }
+        summary.append(tr);
+    }
+    const rows=lowRows(lowBms.value),isLow=(lowCellData?.mode||edgeMode.value)==='low';
+    for(const metric of ['delta_mv','min_mv','soc']){
+        const c=document.getElementById('low-chart-'+metric),w=c.clientWidth,h=260;
+        if(!w)continue;
+        const dpr=window.devicePixelRatio||1;c.width=w*dpr;c.height=h*dpr;
+        const ctx=c.getContext('2d');ctx.scale(dpr,dpr);
+        if(!rows.length){ctx.fillStyle='#b7c0cf';ctx.font='14px system-ui';ctx.fillText('Geen celmetingen in deze periode',16,60);c.tipAt=null;continue;}
+        const series=metric==='min_mv'?[['min_mv',isLow?'#ff6b6b':'#65d48b',false],['max_mv',isLow?'#65d48b':'#ff6b6b',false]]:metric==='soc'?[['soc',packColors[lowBms.value],false],['own_soc','#d5c4ff',true]]:[['delta_mv',packColors[lowBms.value],false]];
+        const scale=metric==='min_mv'?1000:1;
+        const refs=metric==='min_mv'?(isLow?[2.8,3.0]:[]):metric==='soc'?[isLow?6:95]:[];
+        let lo=Infinity,hi=-Infinity;
+        for(const p of rows)for(const [field] of series)if(Number.isFinite(p[field])){lo=Math.min(lo,p[field]/scale);hi=Math.max(hi,p[field]/scale);}
+        for(const v of refs){lo=Math.min(lo,v);hi=Math.max(hi,v);}
+        if(!Number.isFinite(lo)){lo=0;hi=1;}
+        const pad=Math.max((hi-lo)*.1,metric==='min_mv'?.01:1);lo-=pad;hi+=pad;
+        if(metric==='delta_mv')lo=Math.max(0,lo);
+        const L=58,R=12,T=18,B=45,start=rows[0].ts,end=Math.max(start+1,rows[rows.length-1].ts);
+        const x=t=>L+(t-start)/(end-start)*(w-L-R),y=v=>h-B-(v-lo)/(hi-lo)*(h-T-B);
+        ctx.font='12px system-ui';ctx.lineWidth=1;
+        for(let i=0;i<=4;i++){
+            const v=lo+(hi-lo)*i/4;ctx.strokeStyle='#333b49';ctx.beginPath();ctx.moveTo(L,y(v));ctx.lineTo(w-R,y(v));ctx.stroke();ctx.fillStyle='#b7c0cf';ctx.textAlign='right';ctx.fillText(v.toFixed(metric==='min_mv'?2:0),L-6,y(v)+4);
+        }
+        for(let i=0;i<=2;i++){
+            const t=start+(end-start)*i/2,d=new Date(t*1000);ctx.textAlign=i===0?'left':i===2?'right':'center';
+            ctx.fillText(d.toLocaleDateString('nl-NL',{timeZone:'Europe/Amsterdam',day:'2-digit',month:'2-digit'}),x(t),h-23);
+            ctx.fillText(d.toLocaleTimeString('nl-NL',{timeZone:'Europe/Amsterdam',hour:'2-digit',minute:'2-digit'}),x(t),h-7);
+        }
+        ctx.save();ctx.beginPath();ctx.rect(L,T,w-L-R,h-T-B);ctx.clip();
+        for(const ref of refs){ctx.strokeStyle='#9099a8';ctx.setLineDash([3,4]);ctx.beginPath();ctx.moveTo(L,y(ref));ctx.lineTo(w-R,y(ref));ctx.stroke();ctx.fillStyle='#b7c0cf';ctx.textAlign='right';ctx.fillText(String(ref).replace('.',',')+(metric==='soc'?'%':' V'),w-R-4,y(ref)-4);}
+        for(const [field,color,dashed] of series){
+            ctx.strokeStyle=color;ctx.lineWidth=1.7;ctx.setLineDash(dashed?[6,4]:[]);ctx.beginPath();let prev=null;
+            for(const p of rows){if(!Number.isFinite(p[field])){prev=null;continue;}if(!prev||p.ts-prev.ts>lowGap()||(field==='own_soc'&&p.own_reference!==prev.own_reference))ctx.moveTo(x(p.ts),y(p[field]/scale));else ctx.lineTo(x(p.ts),y(p[field]/scale));prev=p;}
+            ctx.stroke();
+        }
+        ctx.restore();ctx.setLineDash([]);
+        c.tipAt=px=>{
+            const t=start+Math.max(0,Math.min(1,(px-L)/(w-L-R)))*(end-start),p=nearestPoint(rows,'ts',t),color=packColors[lowBms.value];
+            const hit=Math.abs(p.ts-t)<=Math.max(lowGap(),(end-start)/(w-L-R))?p:null,value=(v,n,unit)=>hit?tipNum(v,n,unit):'–';
+            const cell=(mv,ids)=>hit?tipNum(mv/1000,3,'V')+' C'+ids.split(',').join('/C'):'–';
+            return {x:x(hit?hit.ts:t),top:T,bottom:h-B,title:tipTime(hit?hit.ts:t),
+                dots:hit?series.filter(([field])=>Number.isFinite(hit[field])).map(([field,tint])=>[x(hit.ts),y(hit[field]/scale),tint]):[],
+                rows:[[[lowBms.value,color],hit?'':'geen meting'],['Delta',[value(p.delta_mv,0,'mV'),color]],['Laagste cel',cell(p.min_mv,p.min_cells)],['Hoogste cel',cell(p.max_mv,p.max_cells)],
+                    ['Packspanning',value(p.voltage,2,'V')],['BMS-SOC',value(p.soc,2,'%')],['Eigen SOC',value(p.own_soc,2,'%')],['Stroom',value(p.current,1,'A')]]};
+        };
+    }
+    showTip();
+}
+for(const metric of ['delta_mv','min_mv','soc'])chartTip(document.getElementById('low-chart-'+metric));
+lowPanel.addEventListener('toggle',()=>{if(lowPanel.open)loadLowCells();});
+edgeMode.addEventListener('change',loadLowCells);
+lowBms.addEventListener('change',drawLowCells);lowHours.addEventListener('change',loadLowCells);
+document.getElementById('low-cell-refresh').addEventListener('click',loadLowCells);
+window.addEventListener('resize',()=>{if(lowPanel.open)drawLowCells();});
+setInterval(()=>{if(lowPanel.open)loadLowCells();},30000);
+document.getElementById('low-cell-csv').addEventListener('click',async()=>{
+    if(!lowRows(lowBms.value).length){setText('low-cell-status','Geen meetpunten om te downloaden.');return;}
+    // De grafiek is samengevat; de CSV bevat alle metingen.
+    const button=document.getElementById('low-cell-csv');button.disabled=true;setText('low-cell-status','Alle metingen ophalen…');
+    let full;
+    try{
+        const r=await fetch('/api/low-cells?hours='+lowHours.value+'&mode='+edgeMode.value+'&bms='+lowBms.value,{cache:'no-store'});
+        if(!r.ok)throw Error('Ophalen mislukt (HTTP '+r.status+').');
+        full=await r.json();
+    }catch(e){setText('low-cell-status',e.message);return;}
+    finally{button.disabled=false;}
+    const fields=full.fields,rows=full.rows.map(row=>Object.fromEntries(fields.map((f,i)=>[f,row[i]])));
+    const quote=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+    const csv=[fields.map(quote).join(';'),...rows.map(p=>fields.map(f=>quote(p[f])).join(';'))].join('\r\n');
+    const url=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'}));
+    const a=document.createElement('a');a.href=url;a.download='pace-celdelta-'+(full.mode||'low')+'-'+lowBms.value+'-'+lowHours.value+'uur.csv';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+    setText('low-cell-status','CSV gedownload · '+rows.length+' metingen.');
+});
+
+document.getElementById('cell-edge-import').addEventListener('click',async()=>{
+    const files=[...document.getElementById('cell-edge-files').files],button=document.getElementById('cell-edge-import');
+    if(!files.length){setText('cell-edge-import-status','Selecteer eerst een oude log.');return;}
+    button.disabled=true;const results=[];
+    try{
+        for(const file of files){
+            setText('cell-edge-import-status','Importeren: '+file.name+'…');
+            try{
+                const form=new FormData();form.append('file',file);
+                const response=await fetch('/api/cell-archive/import',{method:'POST',body:form});
+                const data=await response.json();if(!response.ok)throw Error(data.error||'Import mislukt');
+                results.push(file.name+': '+data.inserted+' toegevoegd, '+data.duplicates+' al aanwezig, '+data.skipped+' buiten bereik/ongeschikt.');
+            }catch(e){results.push(file.name+': '+e.message);}
+        }
+        setText('cell-edge-import-status',results.join(' | '));loadDeltaDays();await loadLowCells();
+    }finally{button.disabled=false;}
+});
+
+let liveBusy=false;
 async function refreshLive() {
-    
+    if(liveBusy||document.hidden)return; // Nooit verzoeken opstapelen op een trage verbinding.
+    liveBusy=true;
     try {
 
         const response = await fetch(
@@ -4806,6 +5600,7 @@ async function refreshLive() {
         );
 
     }
+    finally { liveBusy=false; }
 
 }
 
@@ -4829,16 +5624,32 @@ window.setInterval(
 # WEB ROUTES
 # ============================================================
 
+_page_template = None
+
+
+def page_template():
+    """Sjabloon een keer vertalen; dat kostte op de Pi bij elke paginaopening seconden."""
+    global _page_template
+    if _page_template is None:
+        _page_template = app.jinja_env.from_string(PAGE)
+    return _page_template
+
+
 @app.route("/")
 def index():
+    with history_lock:    # vóór cache_lock, nooit genest
+        own_capacities = {bms: coulomb_capacity(bms) for bms in BMS_ADDRESSES.values()}
     with cache_lock:
-        page = render_template_string(PAGE, all_params=dict(parameter_cache),
+        context = dict(all_params=dict(parameter_cache),
             all_errors=dict(last_parameter_error), all_messages=dict(last_action_message),
             capacities=dict(capacity_cache), capacity_errors=dict(capacity_errors),
-            extra=extra_settings,temp_groups=TEMP_GROUPS)
+            extra=extra_settings,temp_groups=TEMP_GROUPS,can_bms=CAN_CONNECTED_BMS,
+            own_capacities=own_capacities, own_capacity_min=COULOMB_CAPACITY_MIN, own_capacity_max=COULOMB_CAPACITY_MAX)
         for bms in last_action_message:
             last_action_message[bms] = None
-        return page
+    # Buiten cache_lock: het opbouwen van de pagina houdt de live-waarden niet op.
+    app.update_template_context(context)
+    return compressed_reply(page_template().render(context), 'text/html')
 
 
 @app.route(
@@ -5020,6 +5831,65 @@ def read_limiter_status_fresh():
         "instructions_raw": f"0x{status['instructions']:02X}",
     }
     return limiter_status_from_snapshot(snapshot)
+
+
+# PACE v25: EB reads / EC writes CAN, RS485, selection (three bytes).
+# Reference: nkinnan/esphome-pace-bms pace_bms_protocol_v25.cpp,
+# exampleWriteProtocolsRequestV25. DEYE=41 is verified in this installation.
+@app.route("/parameters/can-protocol", methods=["POST"])
+def web_write_can_protocol():
+    bms = current_bms()
+    attempted = False
+    observed = None
+    try:
+        if bms != CAN_CONNECTED_BMS:
+            raise ValueError("CAN wijzigen kan alleen bij de BMS die met de omvormer is verbonden")
+        can = int(request.form["can_protocol"])
+        expected_can = int(request.form["expected_can"])
+        if can not in (0x01, 0x29):
+            raise ValueError("Kies DEYE of PYLON")
+        with serial_locks[bms]:
+            before = parse_protocols(param_request(0xEB))
+            if before["can_raw"] != expected_can:
+                raise ValueError("CAN-protocol is intussen veranderd; lees de instellingen opnieuw")
+            if before["selection_raw"] != 1:
+                raise ValueError("Protocolkeuze staat niet op Handmatig; stel dit eerst in PBMS Tools in")
+            if before["can_raw"] == can:
+                last_action_message[bms] = "CAN-protocol staat al op de gekozen waarde; niets geschreven"
+                return redirect(url_for("index"))
+            wanted = bytes([can, before["rs485_raw"], before["selection_raw"]])
+            attempted = True
+            param_write(0xEC, wanted)
+            time.sleep(0.50)
+            observed = parse_protocols(param_request(0xEB))
+            with cache_lock:
+                if parameter_cache.get(bms):
+                    parameter_cache[bms]["protocols"] = observed
+            if any(observed[k] != v for k, v in zip(
+                    ("can_raw", "rs485_raw", "selection_raw"), wanted)):
+                raise RuntimeError("Teruglezing wijkt af; controleer de weergegeven protocollen")
+            log_setting_write(bms, "CAN-protocol", before, observed)
+            with cache_lock:
+                parameters = parameter_cache.get(bms)
+            if parameters:
+                record_parameter_event(parameters)
+        last_action_message[bms] = (
+            "CAN-protocol opgeslagen en teruggelezen: "
+            + ("DEYE" if can == 0x29 else "PYLON")
+            + " · RS485 ongewijzigd. Controleer de BMS-verbinding op de Deye."
+        )
+    except Exception as exc:
+        if attempted and observed is None:
+            # A lost reply does not prove a failed write. Never automatically retry.
+            with cache_lock:
+                parameter_cache[bms] = None
+            last_action_message[bms] = (
+                f"CAN-protocol: schrijfresultaat onbekend ({exc}). "
+                "Gebruik Opnieuw lezen voordat je nogmaals schrijft."
+            )
+        else:
+            last_action_message[bms] = f"CAN-protocol niet bevestigd: {exc}"
+    return redirect(url_for("index"))
 
 
 @app.route("/parameters/charge-overcurrent", methods=["POST"])
@@ -5641,7 +6511,8 @@ def web_write_pack_ov():
 def setup_mqtt():
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
                          client_id="pace-bmsrs232", protocol=mqtt.MQTTv5)
-    client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
+    if MQTT_USER:    # leeg = broker zonder login
+        client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
     client.will_set(GLOBAL_AVAILABILITY, payload="offline", qos=1, retain=True)
     def on_connect(client, userdata, flags, reason_code, properties):
         print(f"MQTT connect: {reason_code}", flush=True)
@@ -5674,12 +6545,12 @@ CAPACITY_EVENT_LIMIT = 3000
 HISTORY_SCHEMA_VERSION = 2
 # Derived values and raw bytes are not repeated in each five-second sample.
 SAMPLE_FIELDS = (
-    'bms', 'timestamp', 'soc', 'remaining_capacity_ah', 'full_capacity_ah',
+    'bms', 'timestamp', 'coulomb', 'soc', 'remaining_capacity_ah', 'full_capacity_ah',
     'cycle_count', 'current', 'voltage', 'cells', 'temperatures',
     'fully_charged', 'charge_mosfet', 'discharge_mosfet',
     'alarm', 'protection', 'fault', 'balancing_cells',
 )
-SAMPLE_JSON_FIELDS = ('cells', 'temperatures', 'balancing_cells')
+SAMPLE_JSON_FIELDS = ('cells', 'temperatures', 'balancing_cells', 'coulomb')
 SAMPLE_SQL_FIELDS = tuple('ts' if k == 'timestamp' else k for k in SAMPLE_FIELDS)
 HISTORY_PRUNE_INTERVAL = 3600
 history_last_prune = 0.0
@@ -5716,6 +6587,7 @@ def prune_history(force=False):
     if not force and clock - history_last_prune < HISTORY_PRUNE_INTERVAL:
         return
     cutoff = time.time()
+    history_db.execute('DELETE FROM low_cell_samples WHERE ts < ?', (cutoff-LOW_CELL_RETENTION,))
     history_db.execute('DELETE FROM samples WHERE ts < ?', (cutoff-SAMPLE_RETENTION_SECONDS,))
     for capacity, days, limit in ((False, EVENT_RETENTION_SECONDS, EVENT_LIMIT),
                                   (True, CAPACITY_RETENTION_SECONDS, CAPACITY_EVENT_LIMIT)):
@@ -5750,6 +6622,463 @@ def parameter_log_values(data):
     return values
 
 
+# Independent low-end archive: derived from the original five-second samples.
+LOW_CELL_RETENTION = 45 * 86400
+LOW_CELL_FIELDS = ('bms', 'ts', 'soc', 'own_soc', 'current', 'voltage',
+                   'min_mv', 'max_mv', 'delta_mv', 'min_cells', 'max_cells', 'own_reference')
+
+
+def low_cell_record(bms, stamp, soc, current, voltage, cells, coulomb, include_high=False):
+    try:
+        cells = json.loads(cells) if isinstance(cells, str) else cells
+        if not isinstance(cells, list) or len(cells) < 2:
+            return None
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) and 0 < v < 5 for v in cells):
+            return None
+        mv = [round(v * 1000) for v in cells]
+        low, high = min(mv), max(mv)
+        valid_soc = isinstance(soc, (int, float)) and math.isfinite(soc)
+        if not ((valid_soc and soc <= 20) or low <= 3100 or
+                (include_high and ((valid_soc and soc >= 90) or high >= 3450))):
+            return None
+        try:
+            own = json.loads(coulomb) if isinstance(coulomb, str) else coulomb
+        except (ValueError, TypeError):
+            own = {}
+        own = own if isinstance(own, dict) and not own.get('error') else {}
+        own_soc = own.get('soc')
+        if not isinstance(own_soc, (int, float)) or not math.isfinite(own_soc):
+            own_soc = None
+        return (bms, stamp, soc if valid_soc else None, own_soc, current, voltage,
+                low, high, high-low,
+                ','.join(str(i+1) for i,v in enumerate(mv) if v == low),
+                ','.join(str(i+1) for i,v in enumerate(mv) if v == high),
+                json.dumps([own.get('reference_ts'), own.get('gap_count')]))
+    except (ValueError, TypeError):
+        return None
+
+
+def init_low_cells():
+    # Run before ordinary retention deletes rows; transactions make retries safe.
+    history_db.execute('CREATE TABLE IF NOT EXISTS low_cell_samples ('
+        'bms TEXT NOT NULL,ts REAL NOT NULL,soc REAL,own_soc REAL,current REAL,voltage REAL,'
+        'min_mv INTEGER,max_mv INTEGER,delta_mv INTEGER,min_cells TEXT,max_cells TEXT,own_reference TEXT,PRIMARY KEY(bms,ts))')
+    history_db.execute('CREATE INDEX IF NOT EXISTS low_cell_ts ON low_cell_samples(ts)')
+    history_db.execute('CREATE TABLE IF NOT EXISTS low_cell_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+    history_db.execute('CREATE TABLE IF NOT EXISTS cell_delta_full_days (mode TEXT NOT NULL,day TEXT NOT NULL,bms TEXT NOT NULL,'
+        'ts REAL,soc REAL,own_soc REAL,current REAL,voltage REAL,min_mv INTEGER,max_mv INTEGER,delta_mv INTEGER,'
+        'min_cells TEXT,max_cells TEXT,extreme_mv INTEGER,extreme_cells TEXT,extreme_ts REAL,PRIMARY KEY(mode,day,bms))')
+    history_db.execute('CREATE TABLE IF NOT EXISTS soc_hours (hour INTEGER PRIMARY KEY,mean REAL,low REAL,low_ts REAL,'
+        'high REAL,high_ts REAL,source TEXT NOT NULL)')
+    if not history_db.execute("SELECT 1 FROM low_cell_meta WHERE key='backfill_v2'").fetchone():
+        cursor = history_db.execute('SELECT bms,ts,soc,current,voltage,cells,coulomb FROM samples ORDER BY ts')
+        count = 0
+        while True:
+            batch = cursor.fetchmany(1000)
+            if not batch:
+                break
+            records = [r for row in batch if (r := low_cell_record(*row, include_high=True)) is not None]
+            history_db.executemany('INSERT OR IGNORE INTO low_cell_samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', records)
+            count += len(records)
+        history_db.execute('INSERT INTO low_cell_meta VALUES (?,?)',
+                           ('backfill_v2', json.dumps({'timestamp':time.time(),'rows':count})))
+
+
+# Dagmaxima van de celdelta: een rij per gebied, dag en BMS. Wordt niet opgeschoond, zodat de trend blijft groeien.
+# Alleen echt leeg (ca. 5 %) of echt vol (100 %), beoordeeld op de packspanning (16 LFP-cellen): de BMS-SOC kan te ver afwijken.
+# Bovenin telt ook een meting met BMS-SOC 100 % vlak onder die grens.
+DELTA_DAY_PACK = {'low': 48.7, 'high': 56.4}
+DELTA_DAY_FIELDS = ('day', 'bms', 'ts', 'soc', 'own_soc', 'current', 'voltage', 'min_mv', 'max_mv', 'delta_mv',
+                    'min_cells', 'max_cells', 'extreme_mv', 'extreme_cells', 'extreme_ts')
+DELTA_DAY_ZONE = ZoneInfo('Europe/Amsterdam')
+delta_fill_progress = None    # None = klaar, anders 0..1
+
+
+def delta_day(mode, stamp):
+    """Onderin loopt een dag van 12:00 tot 12:00 (avond en nacht horen bij elkaar), bovenin is het de kalenderdag."""
+    local = datetime.fromtimestamp(stamp, DELTA_DAY_ZONE)
+    day = local.date()
+    if mode == 'low' and local.hour < 12:
+        day -= timedelta(days=1)
+    return day.isoformat()
+
+
+def reduce_delta_days(records):
+    """Per (gebied, dag, BMS) de rij met de grootste delta en de uiterste celspanning; bij gelijke waarden de vroegste."""
+    days = {}
+    for row in records:
+        bms, stamp, voltage, low, high, delta, low_cells, high_cells = row[0], row[1], *row[5:11]
+        if voltage is None:
+            continue
+        for mode, hit, extreme, cells in (('low', voltage <= DELTA_DAY_PACK['low'], low, low_cells),
+                                          ('high', voltage >= DELTA_DAY_PACK['high'] or voltage >= 56 and (row[2] or 0) >= 99.5, high, high_cells)):
+            if not hit:
+                continue
+            key = (mode, delta_day(mode, stamp), bms)
+            best, edge = days.get(key, (None, None))
+            if best is None or (-delta, stamp) < (-best[8], best[1]):
+                best = tuple(row)
+            rank = lambda value, ts: (value if mode == 'low' else -value, ts)
+            if edge is None or rank(extreme, stamp) < rank(edge[0], edge[2]):
+                edge = (extreme, cells, stamp)
+            days[key] = (best, edge)
+    return days
+
+
+def store_delta_days(days):
+    """Binnen history_lock en een transactie. Volgorde maakt niet uit en herhalen kan; schrijft alleen bij een nieuw uiterste."""
+    for (mode, day, bms), (best, edge) in days.items():
+        values = (mode, day, bms, best[1], *best[2:11], *edge)
+        history_db.execute(
+            'INSERT INTO cell_delta_full_days VALUES ('+','.join('?'*len(values))+') ON CONFLICT(mode,day,bms) DO UPDATE SET '
+            +','.join(f'{name}=excluded.{name}' for name in DELTA_DAY_FIELDS[2:12])+
+            ' WHERE excluded.delta_mv>delta_mv OR (excluded.delta_mv=delta_mv AND excluded.ts<ts)', values)
+        history_db.execute(
+            'UPDATE cell_delta_full_days SET extreme_mv=?,extreme_cells=?,extreme_ts=? WHERE mode=? AND day=? AND bms=? AND '
+            '(extreme_mv'+('>' if mode == 'low' else '<')+'? OR (extreme_mv=? AND extreme_ts>?))',
+            (*edge, mode, day, bms, edge[0], edge[0], edge[2]))
+
+
+def soc_hours_import():
+    """Optioneel: oudere uurgemiddelden, bijvoorbeeld uit Home Assistant, uit pace_soc_hours.json naast de database.
+
+    Inhoud: {"start": <Unix-tijd gedeeld door 3600>, "values": [gemiddelde SOC per uur, ...]}
+    """
+    try:
+        data = json.loads(HISTORY_PATH.with_name('pace_soc_hours.json').read_text(encoding='utf-8'))
+        rows = [(int(data['start'])+index, float(value)) for index, value in enumerate(data['values'])]
+        if not all(0 <= value <= 100 for _, value in rows):
+            raise ValueError('SOC buiten 0-100')
+        return rows
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f'pace_soc_hours.json overgeslagen: {exc}', flush=True)
+        return []
+
+
+soc_hour_state = None
+
+
+def soc_hour_add(state, bms, stamp, soc):
+    """Gemiddelde van drie packs, alleen als alle drie binnen tien seconden gemeten zijn."""
+    if soc is None:
+        return
+    state['latest'][bms] = (stamp, soc)
+    values = [state['latest'].get(name) for name in BMS_ADDRESSES.values()]
+    if any(value is None or abs(stamp-value[0]) > 10 for value in values):
+        return
+    mean = sum(value[1] for value in values)/len(values)
+    state['total'] += mean
+    state['count'] += 1
+    if state['low'] is None or mean < state['low'][0]:
+        state['low'] = (mean, stamp)
+    if state['high'] is None or mean > state['high'][0]:
+        state['high'] = (mean, stamp)
+
+
+def soc_hour_new(hour, rows=()):
+    state = {'hour': hour, 'latest': {}, 'total': 0, 'count': 0, 'low': None, 'high': None}
+    for bms, stamp, soc in rows:
+        soc_hour_add(state, bms, stamp, soc)
+    return state
+
+
+def soc_hour_store(state):
+    """Binnen history_lock en een transactie."""
+    if state['count']:
+        history_db.execute("INSERT OR REPLACE INTO soc_hours VALUES (?,?,?,?,?,?,'meting')",
+            (state['hour'], round(state['total']/state['count'], 2), round(state['low'][0], 2), state['low'][1],
+             round(state['high'][0], 2), state['high'][1]))
+
+
+SOC_HOUR_SQL = 'SELECT bms,ts,soc FROM samples WHERE ts>=? AND ts<? ORDER BY ts'
+
+
+def soc_hour_live(bms, stamp, soc):
+    """Na het opslaan van een meting; het lopende uur wordt na een herstart uit de metingen opgebouwd."""
+    global soc_hour_state
+    hour = int(stamp//3600)
+    if soc_hour_state is None or hour > soc_hour_state['hour']:
+        soc_hour_state = soc_hour_new(hour, history_db.execute(SOC_HOUR_SQL, (hour*3600, hour*3600+3600)).fetchall())
+    elif hour == soc_hour_state['hour']:
+        soc_hour_add(soc_hour_state, bms, stamp, soc)
+    else:
+        return
+    soc_hour_store(soc_hour_state)
+
+
+def store_soc_extremes(records):
+    """Exacte dalen en toppen uit het celarchief bij uren die alleen een uurgemiddelde hebben. Binnen history_lock."""
+    hours = {}
+    for row in sorted(records, key=lambda row: row[1]):
+        hour = int(row[1]//3600)
+        if hour not in hours:
+            hours[hour] = soc_hour_new(hour)
+        soc_hour_add(hours[hour], row[0], row[1], row[2])
+    for hour, state in hours.items():
+        # Het archief bevat alleen SOC tot 20 % en vanaf 90 %; daarbinnen is het uiterste van dat uur bekend.
+        if state['low'] and state['low'][0] <= 20:
+            history_db.execute("UPDATE soc_hours SET low=?,low_ts=? WHERE hour=? AND source='ha' AND (low IS NULL OR low>?)",
+                               (round(state['low'][0], 2), state['low'][1], hour, round(state['low'][0], 2)))
+        if state['high'] and state['high'][0] >= 90:
+            history_db.execute("UPDATE soc_hours SET high=?,high_ts=? WHERE hour=? AND source='ha' AND (high IS NULL OR high<?)",
+                               (round(state['high'][0], 2), state['high'][1], hour, round(state['high'][0], 2)))
+
+
+def fill_soc_hours(pause):
+    """Uren van voor deze versie: eerst het optionele uurbestand waar niets is, daarna de eigen metingen van de laatste dagen."""
+    with history_lock:
+        with history_db:
+            history_db.executemany("INSERT OR IGNORE INTO soc_hours VALUES (?,?,NULL,NULL,NULL,NULL,'ha')",
+                                   soc_hours_import())
+    first = read_history([('SELECT MIN(ts) FROM samples', ())])[0][0][0]
+    if first is None:
+        return
+    for hour in range(int(first//3600)+1, int(time.time()//3600)):
+        state = soc_hour_new(hour, read_history([(SOC_HOUR_SQL, (hour*3600, hour*3600+3600))])[0])
+        with history_lock:
+            with history_db:
+                soc_hour_store(state)
+        if stop_event.wait(pause):
+            return
+
+
+def fill_delta_days(pause=0.2):
+    """Archief in stukken van drie uur meenemen, naast het meten. Na een onderbreking begint het gewoon opnieuw."""
+    global delta_fill_progress
+    try:
+        delta_fill_progress = 0
+        fill_soc_hours(pause/2)
+        begun = time.time()
+        done, first = read_history([("SELECT value FROM low_cell_meta WHERE key='delta_days_v2'", ()),
+                                    ('SELECT MIN(ts) FROM low_cell_samples', ())])
+        start = first[0][0]
+        if start is None:
+            start = begun
+        if done:    # Eerder gevuld: alleen de tijd sinds die keer, bijvoorbeeld na tijdelijk gebruik van een oudere versie.
+            start = max(start, json.loads(done[0][0])['until']-60)
+        start = start//3600*3600
+        stamp, total = start, max(1, begun-start)
+        while stamp <= begun:
+            rows = read_history([('SELECT '+','.join(LOW_CELL_FIELDS)+' FROM low_cell_samples WHERE ts>=? AND ts<?', (stamp, stamp+10800))])[0]
+            days = reduce_delta_days(rows)
+            if rows:
+                with history_lock:
+                    with history_db:
+                        store_delta_days(days)
+                        store_soc_extremes(rows)
+            stamp += 10800
+            delta_fill_progress = min(1, (stamp-start)/total)
+            if stop_event.wait(pause):
+                return
+        with history_lock:
+            with history_db:
+                history_db.execute("INSERT OR REPLACE INTO low_cell_meta VALUES ('delta_days_v2',?)", (json.dumps({'until': begun}),))
+        delta_fill_progress = None
+    except Exception as exc:
+        # De metingen gaan door; bij de volgende start wordt het opnieuw geprobeerd.
+        delta_fill_progress = None
+        print(f'Dagmaxima celdelta vullen mislukt: {exc}', flush=True)
+
+
+def expand_log(payload):
+    if payload.get('export', {}).get('schema_version') != 3:
+        return payload
+    fields = payload['export']['sample_fields']
+    contexts = payload['coulomb_contexts']
+    samples = []
+    for row in payload['samples']:
+        if len(row) != len(fields):
+            raise ValueError('Onjuiste meetrijlengte')
+        sample = dict(zip(fields, row))
+        cell = sample.get('coulomb')
+        if cell is not None:
+            index = cell[0]
+            if not isinstance(index, int) or not 0 <= index < len(contexts):
+                raise ValueError('Onbekende coulombcontext')
+            context = contexts[index]
+            if len(cell) - 1 != len(context['fields']):
+                raise ValueError('Onjuiste coulombwaardelengte')
+            sample['coulomb'] = dict(context['values'])
+            sample['coulomb'].update(zip(context['fields'], cell[1:]))
+        samples.append(sample)
+    result = {k: v for k, v in payload.items() if k != 'coulomb_contexts'}
+    result['samples'] = samples
+    metadata = dict(payload['export'])
+    metadata['schema_version'] = metadata.pop('source_schema_version', 2)
+    metadata.pop('sample_encoding', None)
+    metadata.pop('coulomb_encoding', None)
+    result['export'] = metadata
+    return result
+
+
+
+def import_cell_archive(payload):
+    now = time.time()
+    prepared = []
+    skipped = 0
+    if payload.get('format') == 'pace-cell-archive-v1':
+        fields = payload.get('fields')
+        if fields != list(LOW_CELL_FIELDS):
+            raise ValueError('Onbekend celarchiefschema')
+        for row in payload.get('rows', []):
+            if len(row) != len(fields):
+                raise ValueError('Onjuiste celarchief-rij')
+            bms, stamp, soc, own, current, voltage, low, high, delta, low_ids, high_ids, ref = row
+            if bms not in BMS_ADDRESSES.values() or not isinstance(stamp, (int,float)) or not math.isfinite(stamp):
+                raise ValueError('Onbekende BMS of ongeldige tijd')
+            if not all(isinstance(v, int) and not isinstance(v,bool) for v in (low,high,delta)) or not 0 < low <= high < 5000 or delta != high-low:
+                raise ValueError('Ongeldige celspanningen of delta')
+            if any(v is not None and (not isinstance(v,(int,float)) or not math.isfinite(v)) for v in (soc,own,current,voltage)):
+                raise ValueError('Ongeldige meetwaarde')
+            if not all(isinstance(v,str) for v in (low_ids,high_ids,ref)):
+                raise ValueError('Ongeldige celnummers/referentie')
+            if not now-LOW_CELL_RETENTION <= stamp <= now or not ((soc is not None and (soc<=20 or soc>=90)) or low<=3100 or high>=3450):
+                skipped += 1;continue
+            prepared.append(tuple(row))
+    else:
+        if payload.get('export',{}).get('schema_version') not in (1,2,3):
+            raise ValueError('Geen ondersteunde PACE JSON-log')
+        data=expand_log(payload)
+        for sample in data.get('samples',[]):
+            bms,stamp=sample.get('bms'),sample.get('timestamp')
+            if bms not in BMS_ADDRESSES.values() or not isinstance(stamp,(int,float)) or not math.isfinite(stamp) or not now-LOW_CELL_RETENTION<=stamp<=now:
+                skipped+=1;continue
+            record=low_cell_record(bms,stamp,sample.get('soc'),sample.get('current'),sample.get('voltage'),sample.get('cells'),sample.get('coulomb'),include_high=True)
+            if record is None:skipped+=1;continue
+            prepared.append(record)
+    days=reduce_delta_days(prepared)
+    with history_lock:
+        before=history_db.total_changes
+        with history_db:
+            history_db.executemany('INSERT OR IGNORE INTO low_cell_samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',prepared)
+            inserted=history_db.total_changes-before
+            store_delta_days(days)
+            store_soc_extremes(prepared)
+    return dict(inserted=inserted,duplicates=len(prepared)-inserted,skipped=skipped)
+
+
+@app.route('/api/cell-archive/import', methods=['POST'])
+def web_import_cell_archive():
+    upload=request.files.get('file')
+    if upload is None:
+        return jsonify(error='Selecteer een JSON-log'),400
+    try:
+        limit=128*1024*1024
+        raw=upload.stream.read(limit+1)
+        if len(raw)>limit:raise ValueError('Bestand groter dan 128 MB; gebruik een kleinere periode')
+        if raw[:2]==b'\x1f\x8b':
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                raw=stream.read(limit+1)
+            if len(raw)>limit:raise ValueError('Uitgepakte log groter dan 128 MB')
+        payload=json.loads(raw)
+        if not isinstance(payload,dict):raise ValueError('Geen PACE-logobject')
+        result=import_cell_archive(payload)
+        low_chart_cache.clear()
+        return jsonify(**result)
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError,OSError,EOFError,zlib.error) as exc:
+        return jsonify(error='Import niet uitgevoerd: '+str(exc)),400
+
+
+def read_history(queries):
+    """Lees via een eigen alleen-lezen verbinding (WAL): grafieken houden de metingen niet op."""
+    db = sqlite3.connect(HISTORY_PATH.resolve().as_uri()+'?mode=ro', uri=True, timeout=5)
+    try:
+        return [db.execute(sql, args).fetchall() for sql, args in queries]
+    finally:
+        db.close()
+
+
+def compressed_reply(text, mimetype, **headers):
+    """Gecomprimeerd antwoord als de browser dat aankan."""
+    body = text.encode()
+    headers['Vary'] = 'Accept-Encoding'
+    if 'gzip' in request.headers.get('Accept-Encoding', ''):
+        body = gzip.compress(body, 4)
+        headers['Content-Encoding'] = 'gzip'
+    return Response(body, mimetype=mimetype, headers=headers)
+
+
+def json_reply(payload):
+    return compressed_reply(json.dumps(payload, separators=(',', ':')), 'application/json', **{'Cache-Control': 'no-store'})
+
+
+LOW_CHART_BUCKETS = 600
+low_chart_cache = {}
+low_chart_lock = threading.Lock()
+
+
+def low_chart_data(hours, mode, condition, now):
+    """Per BMS en tijdvak de rijen met hoogste delta, laagste cel, hoogste cel en de laatste meting."""
+    with low_chart_lock:
+        clock = time.monotonic()
+        cached = low_chart_cache.get((hours, mode))
+        if cached and clock - cached[0] < (25 if hours <= 72 else 120):
+            return cached[1]
+        step = hours*3600/LOW_CHART_BUCKETS
+        where = ' FROM low_cell_samples WHERE ts>=? AND ts<=? AND '+condition+' GROUP BY bms'
+        span = (now-hours*3600, now)
+        # SQLite geeft bij één min()/max() de overige kolommen van precies die rij.
+        queries = [('SELECT '+','.join(LOW_CELL_FIELDS)+','+pick+where+f',CAST(ts/{step} AS INTEGER)', span)
+                   for pick in ('max(delta_mv)', 'min(min_mv)', 'max(max_mv)', 'max(ts)')]
+        *picked, counts, first, last, meta = read_history(queries+[
+            ('SELECT bms,COUNT(*)'+where, span),
+            ('SELECT MIN(ts) FROM low_cell_samples', ()), ('SELECT MAX(ts) FROM low_cell_samples', ()),
+            ("SELECT value FROM low_cell_meta WHERE key='backfill_v2'", ())])
+        rows = sorted({row[:-1] for part in picked for row in part}, key=lambda row: (row[1], row[0]))
+        data = dict(fields=LOW_CELL_FIELDS, rows=rows, start=span[0], end=now, step=step, counts=dict(counts),
+                    retained=[first[0][0], last[0][0]], backfill=json.loads(meta[0][0]) if meta else None,
+                    retention_days=45, mode=mode)
+        low_chart_cache[(hours, mode)] = (time.monotonic(), data)
+        return data
+
+
+@app.route('/api/delta-days')
+def api_delta_days():
+    """Dagmaxima en SOC-verloop; leest alleen de dagtabel en de uurtabel."""
+    mode, days = request.args.get('mode', 'low'), request.args.get('days', '45')
+    if mode not in DELTA_DAY_PACK or days not in ('0', '14', '45'):
+        return jsonify(error='Kies onderin of bovenin en 14, 45 of 0 dagen'), 400
+    now = time.time()
+    # Een dag telt pas als alle packs die dag echt leeg of vol waren.
+    rows, hours = read_history([
+        ('SELECT '+','.join(DELTA_DAY_FIELDS)+' FROM cell_delta_full_days WHERE mode=? AND day IN (SELECT day FROM cell_delta_full_days '
+         'WHERE mode=? GROUP BY day HAVING COUNT(*)=?) ORDER BY day,bms', (mode, mode, len(BMS_ADDRESSES))),
+        ('SELECT hour,mean,low,low_ts,high,high_ts FROM soc_hours WHERE hour>=? ORDER BY hour',
+         (int(now//3600)-int(days)*24 if days != '0' else 0,))])
+    return json_reply(dict(fields=DELTA_DAY_FIELDS, rows=rows, soc=hours, mode=mode, now=now, today=delta_day(mode, now), filling=delta_fill_progress))
+
+
+@app.route('/api/low-cells')
+def api_low_cells():
+    try:
+        hours = int(request.args.get('hours', '72'))
+    except (TypeError, ValueError):
+        return jsonify(error='Kies 1, 2, 3, 7, 14, 30 of 45 dagen'), 400
+    if hours not in (24, 48, 72, 168, 336, 720, 1080):
+        return jsonify(error='Kies 1, 2, 3, 7, 14, 30 of 45 dagen'), 400
+    mode = request.args.get('mode', 'low')
+    if mode not in ('low', 'high'):
+        return jsonify(error='Kies onderin of bovenin'), 400
+    condition = '(soc<=20 OR min_mv<=3100)' if mode == 'low' else '(soc>=90 OR max_mv>=3450)'
+    now = time.time()
+    if request.args.get('chart') == '1':
+        return json_reply(low_chart_data(hours, mode, condition, now))
+    # Volledige metingen (CSV-download), desgewenst voor één BMS.
+    span = (now-hours*3600, now)
+    bms = request.args.get('bms')
+    if bms in SERIAL_PORTS:
+        condition, span = condition+' AND bms=?', span+(bms,)
+    rows, retained, meta = read_history([
+        ('SELECT '+','.join(LOW_CELL_FIELDS)+' FROM low_cell_samples WHERE ts>=? AND ts<=? AND '+condition+' ORDER BY ts,bms', span),
+        ('SELECT MIN(ts),MAX(ts),COUNT(*) FROM low_cell_samples', ()),
+        ("SELECT value FROM low_cell_meta WHERE key='backfill_v2'", ())])
+    return json_reply(dict(fields=LOW_CELL_FIELDS, rows=rows, start=now-hours*3600, end=now,
+                           retained=retained[0], backfill=json.loads(meta[0][0]) if meta else None,
+                           retention_days=45, mode=mode))
+
+
 def init_history():
     global history_db
     with history_lock:
@@ -5758,7 +7087,12 @@ def init_history():
         history_db.execute('PRAGMA synchronous=FULL')
         history_db.execute('CREATE TABLE IF NOT EXISTS samples (bms TEXT NOT NULL, ts REAL NOT NULL, soc REAL, current REAL, voltage REAL, PRIMARY KEY (bms, ts))')
         # Breid een bestaande database ter plaatse uit; de grafiekhistorie blijft behouden.
+        history_db.execute('CREATE TABLE IF NOT EXISTS coulomb_pending (bms TEXT PRIMARY KEY, requested_at REAL NOT NULL)')
+        history_db.execute('CREATE TABLE IF NOT EXISTS coulomb_capacity (bms TEXT PRIMARY KEY, capacity_ah REAL NOT NULL, changed_at REAL NOT NULL)')
+        history_db.execute('CREATE TABLE IF NOT EXISTS coulomb_state (bms TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        history_db.execute('CREATE TABLE IF NOT EXISTS coulomb_references (id INTEGER PRIMARY KEY, bms TEXT, ts REAL, reason TEXT, before_state TEXT, after_state TEXT)')
         sample_columns = {
+            'coulomb': 'TEXT',
             'remaining_capacity_ah': 'REAL', 'full_capacity_ah': 'REAL',
             'design_capacity_ah': 'REAL', 'soh': 'REAL', 'cycle_count': 'INTEGER',
             'power': 'REAL', 'min_v': 'REAL', 'max_v': 'REAL',
@@ -5830,6 +7164,7 @@ def init_history():
             payload_new = json.dumps(compact_event_detail(kind, detail), ensure_ascii=False, separators=(',', ':'))
             if payload_new != payload:
                 history_db.execute('UPDATE status_events SET detail=? WHERE id=?', (payload_new,event_id))
+        init_low_cells()
         prune_history(force=True)
         history_db.commit()
         # Reclaim substantial free space once on startup; live writes reuse pages.
@@ -5839,7 +7174,7 @@ def init_history():
             history_db.execute('VACUUM')
 
 def save_history(bms, snapshot):
-    global history_error
+    global history_error, soc_hour_state
     now = time.monotonic()
     if now - history_last.get(bms, -HISTORY_INTERVAL) < HISTORY_INTERVAL:
         return
@@ -5857,6 +7192,13 @@ def save_history(bms, snapshot):
                     values.append(value)
                 history_db.execute('INSERT OR REPLACE INTO samples ('+
                     ','.join(SAMPLE_SQL_FIELDS)+') VALUES ('+','.join('?' for _ in values)+')', values)
+                low_record = low_cell_record(bms, snapshot['timestamp'], snapshot['soc'],
+                                             snapshot['current'], snapshot['voltage'], snapshot['cells'],
+                                             snapshot.get('coulomb'), include_high=True)
+                if low_record is not None:
+                    history_db.execute('INSERT OR REPLACE INTO low_cell_samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', low_record)
+                    store_delta_days(reduce_delta_days([low_record]))
+                soc_hour_live(bms, snapshot['timestamp'], snapshot['soc'])
                 metadata = json.dumps({'design_capacity_ah': snapshot['design_capacity_ah']}, separators=(',', ':'))
                 history_db.execute('INSERT INTO log_pack_metadata VALUES (?,?) ON CONFLICT(bms) DO UPDATE SET value=excluded.value WHERE value != excluded.value', (bms,metadata))
                 prune_history()
@@ -5864,21 +7206,216 @@ def save_history(bms, snapshot):
         history_error = None
     except Exception as exc:
         # Storage failure must not prevent live reads or MQTT publication.
+        soc_hour_state = None    # opnieuw opbouwen uit wat wel is opgeslagen
         if history_error != str(exc):
             print(f'Historie opslaan mislukt: {exc}', flush=True)
         history_error = str(exc)
 
-@app.route('/api/history')
-def api_history():
+def own_average_history(packs):
+    """Arithmetic mean of three recent measurements; never substitute a missing pack."""
+    latest = {}
+    result = []
+    events = sorted((p['timestamp'], bms, p) for bms in BMS_ADDRESSES.values()
+                    for p in packs.get(bms, []))
+    for stamp, bms, point in events:
+        latest[bms] = point
+        values = [latest.get(name) for name in BMS_ADDRESSES.values()]
+        valid = all(p is not None and isinstance(p.get('own_soc'), (int, float))
+                    and math.isfinite(p['own_soc']) and stamp - p['timestamp'] <= 10
+                    for p in values)
+        result.append({'timestamp': stamp,
+                       'own_soc': sum(p['own_soc'] for p in values) / 3 if valid else None,
+                       'own_reference': json.dumps([(p.get('own_reference'), p.get('own_gaps'))
+                                                   for p in values]) if valid else None})
+    return result
+
+
+@app.route('/parameters/coulomb-capacity', methods=['POST'])
+def web_write_coulomb_capacity():
+    """Alleen de eigen telling; geen seriële opdracht. De teller past dit toe bij de volgende meting."""
+    bms = current_bms()
+    try:
+        value = float(request.form.get('capacity_ah', ''))
+        if not COULOMB_CAPACITY_MIN <= value <= COULOMB_CAPACITY_MAX:
+            raise ValueError(f'capaciteit moet tussen {COULOMB_CAPACITY_MIN:.0f} en {COULOMB_CAPACITY_MAX:.0f} Ah liggen')
+        value = round(value, 1)
+        with history_lock:
+            with history_db:
+                history_db.execute('INSERT OR REPLACE INTO coulomb_capacity VALUES (?,?,?)', (bms, value, time.time()))
+        last_action_message[bms] = f'Vaste capaciteit eigen telling opgeslagen: {value:.1f} Ah'
+    except Exception as exc:
+        last_action_message[bms] = f'Vaste capaciteit OPSLAAN FOUT: {exc}'
+    return redirect(url_for('index'))
+
+
+@app.route('/api/coulomb/reanchor', methods=['POST'])
+def request_coulomb_reanchor():
+    """Queue all packs atomically; workers apply to the next fresh measurement."""
     now = time.time()
     with history_lock:
-        rows = history_db.execute('SELECT bms,ts,soc,current,voltage FROM samples WHERE ts >= ? AND ts <= ? ORDER BY ts',
-                                 (now-CHART_HISTORY_SECONDS, now)).fetchall()
+        for bms in BMS_ADDRESSES.values():
+            row = history_db.execute('SELECT value FROM coulomb_state WHERE bms=?', (bms,)).fetchone()
+            if not row or not 0 <= now - json.loads(row[0]).get('timestamp', 0) <= 15:
+                return jsonify(error=f'{bms} heeft geen recente eigen meting; probeer opnieuw zodra alle BMS’en verbonden zijn.'), 409
+        with history_db:
+            for bms in BMS_ADDRESSES.values():
+                history_db.execute('INSERT OR REPLACE INTO coulomb_pending VALUES (?,?)', (bms, now))
+    return jsonify(message='Herijking aangevraagd voor alle drie BMS’en; wordt toegepast bij de volgende verse meting per BMS.')
+
+
+HISTORY_CACHE_SECONDS = 4.5
+history_cache = {}
+history_cache_lock = threading.Lock()
+
+
+def history_point(ts, soc, current, voltage, coulomb):
+    try:
+        own = json.loads(coulomb) if coulomb else {}
+        if not isinstance(own, dict) or own.get('error'):
+            own = {}
+    except (ValueError, TypeError):
+        own = {}
+    return {'timestamp': ts, 'soc': soc, 'current': current, 'voltage': voltage,
+            'own_soc': own.get('soc'), 'own_reference': own.get('reference_ts'),
+            'own_gaps': own.get('gap_count')}
+
+
+def history_recent_body(hours, now):
+    """Laatste uren uit het geheugen; per verzoek alleen nieuwe rijen per BMS bijlezen."""
+    with history_cache_lock:
+        clock = time.monotonic()
+        entry = history_cache.get(hours)
+        if entry is None or clock - entry['built'] >= HISTORY_CACHE_SECONDS:
+            start = now - hours*3600
+            packs = entry['packs'] if entry else {bms: [] for bms in BMS_ADDRESSES.values()}
+            for bms, points in packs.items():
+                after, op = (points[-1]['timestamp'], '>') if points else (start, '>=')
+                with history_lock:
+                    rows = history_db.execute(
+                        'SELECT ts,soc,current,voltage,coulomb FROM samples WHERE bms=? AND ts '+op+' ? AND ts <= ? ORDER BY ts',
+                        (bms, after, now)).fetchall()
+                points.extend(history_point(*row) for row in rows)
+                drop = 0
+                while drop < len(points) and points[drop]['timestamp'] < start:
+                    drop += 1
+                if drop:
+                    del points[:drop]
+            body = json.dumps(dict(packs=packs, own_average=own_average_history(packs), now=now,
+                                   start=start, hours=hours, error=history_error))
+            entry = {'built': clock, 'packs': packs, 'body': body}
+            history_cache[hours] = entry
+        return entry['body']
+
+
+CHART_STEP_SECONDS = 30    # alleen voor de SOC-download van 24-72 uur: ruim onder één pixel
+chart_lock = threading.Lock()
+chart_state = None
+
+
+def chart_extend(state, rows, max_age):
+    """Voeg (bms, meetpunt)-rijen in tijdvolgorde toe; gemiddelde zoals own_average_history."""
+    for bms, point in rows:
+        stamp = point['timestamp']
+        state['packs'][bms].append((round(stamp, 2), point['soc'], point['current'], point['voltage'],
+                                    round(point['own_soc'], 2) if isinstance(point.get('own_soc'), (int, float)) else None))
+        state['latest'][bms] = point
+        average = state['average']
+        if average and round(stamp, 2) < average[-1][0]:
+            continue
+        values = [state['latest'].get(name) for name in BMS_ADDRESSES.values()]
+        valid = all(p is not None and isinstance(p.get('own_soc'), (int, float))
+                    and math.isfinite(p['own_soc']) and stamp - p['timestamp'] <= max_age for p in values)
+        reference = zlib.crc32(json.dumps([(p.get('own_reference'), p.get('own_gaps')) for p in values]).encode()) if valid else None
+        average.append((round(stamp, 2), sum(p['own_soc'] for p in values) / 3 if valid else None, reference))
+
+
+def chart_new_state():
+    return {'packs': {bms: [] for bms in BMS_ADDRESSES.values()}, 'average': [], 'latest': {}, 'built': None}
+
+
+def chart_recent(now):
+    """Laatste twee uur uit het geheugen; alleen nieuwe rijen worden gelezen. Binnen chart_lock."""
+    global chart_state
+    clock = time.monotonic()
+    state = chart_state or chart_new_state()
+    if state['built'] is None or clock - state['built'] >= HISTORY_CACHE_SECONDS:
+        start = now - CHART_HISTORY_SECONDS
+        latest = state['latest']
+        parts = read_history([('SELECT bms,ts,soc,current,voltage,coulomb FROM samples WHERE bms=? AND ts>? AND ts<=? ORDER BY ts',
+                               (bms, max(start, latest[bms]['timestamp']) if bms in latest else start, now))
+                              for bms in BMS_ADDRESSES.values()])
+        chart_extend(state, sorted(((row[0], history_point(*row[1:])) for part in parts for row in part),
+                                   key=lambda item: (item[1]['timestamp'], item[0])), 10)
+        for points in (*state['packs'].values(), state['average']):
+            drop = 0
+            while drop < len(points) and points[drop][0] < start:
+                drop += 1
+            del points[:drop]
+        state['built'] = clock
+        chart_state = state
+    return state
+
+
+def newer_points(points, after):
+    index = len(points)
+    while index and points[index-1][0] > after:
+        index -= 1
+    return points[index:]
+
+
+@app.route('/api/history/chart')
+def api_history_chart():
+    """Grafiekpunten als rijen. after=t1,t2,t3,tgem geeft alleen punten na wat de browser al heeft."""
+    try:
+        hours = int(request.args.get('hours', '2'))
+        after = [float(value) for value in request.args['after'].split(',')] if request.args.get('after') else None
+        if after is not None and (len(after) != 4 or not all(map(math.isfinite, after))):
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify(error='Ongeldige grafiekvraag'), 400
+    if hours not in (2, 24, 48, 72):
+        return jsonify(error='Kies 2, 24, 48 of 72 uur'), 400
+    now = time.time()
+    names = list(BMS_ADDRESSES.values())
+    if hours == 2:
+        with chart_lock:
+            state = chart_recent(now)
+            series = [list(state['packs'][bms]) for bms in names]+[list(state['average'])]
+        if after is not None:
+            series = [newer_points(points, stamp) for points, stamp in zip(series, after)]
+        step = 0
+    else:
+        step = CHART_STEP_SECONDS
+        rows = read_history([(f'SELECT bms,min(ts),soc,current,voltage,coulomb FROM samples WHERE ts>=? AND ts<=? '
+                              f'GROUP BY bms,CAST(ts/{step} AS INTEGER) ORDER BY 2,1', (now-hours*3600, now))])[0]
+        state = chart_new_state()
+        chart_extend(state, ((row[0], history_point(*row[1:])) for row in rows if row[0] in state['packs']), 10+step)
+        series = [state['packs'][bms] for bms in names]+[state['average']]
+    return json_reply(dict(packs=dict(zip(names, series)), own_average=series[3], delta=hours == 2 and after is not None,
+                           now=now, start=now-hours*3600, hours=hours, step=step, error=history_error))
+
+
+@app.route('/api/history')
+def api_history():
+    try:
+        hours = int(request.args.get('hours', '2'))
+    except (ValueError, TypeError):
+        return jsonify(error='Kies 2, 24, 48 of 72 uur'), 400
+    if hours not in (2, 24, 48, 72):
+        return jsonify(error='Kies 2, 24, 48 of 72 uur'), 400
+    now = time.time()
+    if hours == 2:
+        response = app.response_class(history_recent_body(hours, now), mimetype='application/json')
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+    with history_lock:
+        rows = history_db.execute('SELECT bms,ts,soc,current,voltage,coulomb FROM samples WHERE ts >= ? AND ts <= ? ORDER BY ts',
+                                 (now-hours*3600, now)).fetchall()
     packs = {bms: [] for bms in BMS_ADDRESSES.values()}
-    for bms, ts, soc, current, voltage in rows:
+    for bms, ts, soc, current, voltage, coulomb in rows:
         if bms in packs:
-            packs[bms].append({'timestamp': ts, 'soc': soc, 'current': current, 'voltage': voltage})
-    response = jsonify(packs=packs, now=now, error=history_error)
+            packs[bms].append(history_point(ts, soc, current, voltage, coulomb))
+    response = jsonify(packs=packs, own_average=own_average_history(packs), now=now, start=now-hours*3600, hours=hours, error=history_error)
     response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -6081,8 +7618,59 @@ def export_time_range(args, now):
         raise ValueError("De eindtijd moet na de begintijd liggen")
     return period, start, end
 
+# Export layout only: storage and measurement precision remain unchanged.
+COULOMB_EXPORT_DYNAMIC = (
+    'timestamp', 'current', 'voltage', 'soc', 'remaining_ah',
+    'charge_ah', 'discharge_ah', 'charge_kwh', 'discharge_kwh',
+    'difference_pp', 'last_bms_soc',
+)
+
+
+def compact_log_export(payload):
+    """Lossless schema 3: field names once; repeated coulomb context once.
+
+    A coulomb cell is null or [context_index, *values]. Each context describes
+    its own present dynamic fields, retaining absent keys, explicit nulls,
+    unknown fields and error records exactly. No rounding or resampling.
+    """
+    fields = list(payload['export']['sample_fields'])
+    contexts, context_ids, packed = [], {}, []
+    for sample in payload['samples']:
+        if set(sample) != set(fields):
+            raise ValueError('Meetvelden wijken af van exportschema; gebruik klassieke JSON')
+        row = []
+        for key in fields:
+            value = sample[key]
+            if key == 'coulomb' and value is not None:
+                dynamic = [k for k in COULOMB_EXPORT_DYNAMIC if k in value]
+                static = {k: v for k, v in value.items() if k not in dynamic}
+                context = {'fields': dynamic, 'values': static}
+                identity = json.dumps(context, sort_keys=True, separators=(',', ':'), allow_nan=False)
+                if identity not in context_ids:
+                    context_ids[identity] = len(contexts)
+                    contexts.append(context)
+                value = [context_ids[identity]] + [value[k] for k in dynamic]
+            row.append(value)
+        packed.append(row)
+    result = dict(payload)
+    result['samples'] = packed
+    result['coulomb_contexts'] = contexts
+    result['export'] = dict(payload['export'], schema_version=3,
+        sample_encoding='rows', coulomb_encoding='context-and-values',
+        source_schema_version=payload['export']['schema_version'])
+    result['export']['notes'] = list(payload['export'].get('notes', [])) + [
+        'Elke samples-rij volgt export.sample_fields; alle oorspronkelijke meetwaarden blijven behouden.',
+        'Coulomb: null of [contextindex, waarden...]. Context.fields noemt de velden; Context.values bevat overige gegevens.',
+        'Geen afronding of uitdunning toegevoegd; celspanningen en temperaturen blijven per meetmoment behouden.'
+    ]
+    return result
+
+
 @app.route('/api/events/export')
 def api_events_export():
+    export_format = request.args.get('format', 'compact')
+    if export_format not in ('compact', 'gzip', 'classic'):
+        return jsonify(error='Onbekend exportformaat'), 400
     now = time.time()
     try:
         period, start, end = export_time_range(request.args, now)
@@ -6100,6 +7688,9 @@ def api_events_export():
         with history_db:
             prune_history()
         rows=history_db.execute('SELECT id,ts,bms,kind,detail FROM status_events'+where+' ORDER BY id', values).fetchall()
+        reference_rows = history_db.execute(
+            'SELECT id,bms,ts,reason,before_state,after_state FROM coulomb_references'+where+' ORDER BY ts,id', values
+        ).fetchall()
         pack_metadata = {b:json.loads(v) for b,v in history_db.execute('SELECT bms,value FROM log_pack_metadata')}
         parameters_at_export = {b:parameter_log_values(json.loads(v)) for b,v in history_db.execute('SELECT bms,value FROM parameter_baselines')}
         retained=history_db.execute('SELECT MIN(ts),MAX(ts),COUNT(*) FROM status_events').fetchone()
@@ -6115,13 +7706,15 @@ def api_events_export():
         sample=dict(zip(sample_fields,row))
         for field in SAMPLE_JSON_FIELDS:
             value=sample[field]
-            sample[field]=json.loads(value) if value else []
+            sample[field]=json.loads(value) if value else (None if field == 'coulomb' else [])
         for field in ('fully_charged',):
             value=sample[field]
             sample[field]=bool(value) if value is not None else None
         samples.append({key:compact_measurement(key,value) for key,value in sample.items()})
 
-    response=jsonify(
+    payload=dict(
+        coulomb_references=[dict(id=r[0],bms=r[1],timestamp=r[2],reason=r[3],
+                                 before=json.loads(r[4]),after=json.loads(r[5])) for r in reference_rows],
         events=[dict(id=r[0],timestamp=r[1],bms=r[2],kind=r[3],detail=json.loads(r[4])) for r in rows],
         samples=samples,
         pack_metadata=pack_metadata,
@@ -6142,8 +7735,16 @@ def api_events_export():
                 "notes":["Vermogen, celmin/max/delta en SOH zijn afleidbaar uit de metingen.",
                          "Ruwe statusbytes staan bij statuswijzigingen; balansstatus staat in de samples.",
                          "Parameters_at_export zijn laatst uitgelezen instellingen, niet noodzakelijk de instellingen gedurende de gekozen periode."]})
+    if export_format != 'classic':
+        payload = compact_log_export(payload)
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    if export_format == 'gzip':
+        encoded = gzip.compress(encoded, compresslevel=6, mtime=0)
+    response = Response(encoded, mimetype='application/gzip' if export_format == 'gzip' else 'application/json')
     stamp=datetime.fromtimestamp(now,EXPORT_TIMEZONE).strftime("%Y%m%d-%H%M%S")
-    response.headers['Content-Disposition']=f'attachment; filename="pace-statuslog-{period}-{stamp}.json"'
+    suffix = '.json.gz' if export_format == 'gzip' else '.json'
+    label = '-compact' if export_format != 'classic' else ''
+    response.headers['Content-Disposition']=f'attachment; filename="pace-statuslog-{period}{label}-{stamp}{suffix}"'
     response.headers['Cache-Control']='no-store'
     return response
 
@@ -6178,6 +7779,7 @@ def main():
                                           name=f"{bms}-{target.__name__}")
                 workers.append(worker)
                 worker.start()
+        threading.Thread(target=fill_delta_days, daemon=True, name='celdelta-dagmaxima').start()
         import logging
         logging.getLogger('werkzeug').setLevel(logging.ERROR)
         print(f"PACE monitor · 3 eigen RS232-kabels · web :{WEB_PORT} · historie {HISTORY_PATH}", flush=True)
